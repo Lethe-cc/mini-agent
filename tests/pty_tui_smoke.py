@@ -647,6 +647,46 @@ def main():
     expect("[interrupted] You: esc-interrupt" in esc_out,
            "lone Esc aborts the streaming turn")
 
+    # Design 025 shell escape: /shell <cmd> runs in the foreground with the
+    # terminal handed over, reports the exit code, and leaves the session
+    # usable. The command runs once and returns, so no chat turn is created
+    # and the message-count assertion at the end stays exact.
+    os.write(fd, b"/shell echo shell-escape-marker\r")
+    sh_out = strip_csi(read_all(fd, 2.0))
+    expect("shell-escape-marker" in sh_out,
+           "025 child command output reaches the terminal while it owns it")
+    expect("[shell] exit 0" in sh_out and "scrollback" in sh_out,
+           "025 one-shot escape reports the exit code and returns")
+    expect("You: /shell" not in sh_out, "025 escape never becomes a chat turn")
+    # Raw mode must be back: type one character and expect it to land in the
+    # composer as a live echo (a tty left cooked would swallow it until Enter,
+    # and the escape summary row would be the last thing on screen).
+    os.write(fd, b"z")
+    echoed = strip_csi(read_all(fd, 0.6))
+    # Match the START of the row: with the sidebar on, the composer row is
+    # padded to the content width and carries the sidebar column after it.
+    expect(any(ln.startswith("> z ") or ln.startswith("? z ") for ln in echoed.splitlines()),
+           "025 composer still echoes keystrokes after the terminal handoff")
+    os.write(fd, b"\x7f")  # back the draft back to empty
+    read_all(fd, 0.4)
+    # A turn right after the escape proves raw mode, stdin and the provider
+    # connection all survived the handoff.
+    os.write(fd, b"post-shell-turn\r")
+    post = read_all(fd, 4.0)
+    expect("You: post-shell-turn" in post, "025 chat turn works after returning from the shell")
+    # Ctrl-Z opens the interactive form; `exit` closes it. Aborted/extra turns
+    # stay out of storage, so the message count below is unaffected.
+    os.write(fd, b"\x1a")
+    inter = strip_csi(read_all(fd, 1.5))
+    expect("[shell]" not in inter, "025 Ctrl-Z hands the terminal over without a summary row yet")
+    os.write(fd, b"echo ctrlz-marker\r")
+    ctrlz = strip_csi(read_all(fd, 1.0))
+    expect("ctrlz-marker" in ctrlz, "025 Ctrl-Z opens a shell that runs typed commands")
+    os.write(fd, b"exit\r")
+    back = strip_csi(read_all(fd, 2.0))
+    expect("[shell] exit 0" in back and "back in the conversation" in back,
+           "025 leaving the interactive shell returns to the conversation")
+
     # 018 browser: `i` inserts a directory path for the model (Enter now enters
     # dirs); Enter on "../" navigates and keeps focus. Placed last so the async
     # rescan cannot disturb the earlier history-count assertion.
@@ -694,8 +734,9 @@ def main():
     hist_text = open(hist_file).read() if os.path.exists(hist_file) else ""
     hist_lines = hist_text.splitlines()
     expect("/help" in hist_lines and "/version" in hist_lines
-           and "/context" in hist_lines and "/login" in hist_lines,
-           "023 settings commands persisted to input_history")
+           and "/context" in hist_lines and "/login" in hist_lines
+           and "/shell echo shell-escape-marker" in hist_lines,
+           "023 settings commands persisted to input_history (025 /shell included)")
     expect("wrong-key" not in hist_text and "/exit" not in hist_lines
            and "hello" not in hist_lines,
            "023 history file holds no key, no /exit, no chat lines")
@@ -712,8 +753,9 @@ def main():
         expect(data["messages"][0]["role"] == "system",
                "v3 session starts with the system prompt")
         expect([m["role"] for m in data["messages"][1:]]
-               == ["user", "assistant"] * 6,
-               "history stores successful turns including steered queue")
+               == ["user", "assistant"] * 7,
+               "history stores successful turns including steered queue "
+               "(025: the post-shell turn is the seventh; escapes add none)")
 
     # terminal restored: cooked mode check on our own shell is not the pty's;
     # instead assert the child exited cleanly above (RawMode destructor ran

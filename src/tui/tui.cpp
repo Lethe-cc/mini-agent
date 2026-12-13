@@ -313,7 +313,7 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
         screen.commit(auth_status_line(auth));
     }
     screen.commit("Enter sends; Enter while streaming queues; Ctrl-C/Esc interrupt; "
-                  "Ctrl-C twice quits; /help; Tab completes");
+                  "Ctrl-C twice quits; Ctrl-Z shell; /help; Tab completes");
 
     // v2 tool layer (design 008 section 5.4): registry, approval bridge.
     std::string tool_note;
@@ -671,6 +671,70 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                       {{"path", path_raw}, {"lines", std::to_string(preview_pane.lines.size())}});
         return true;
     };
+    // 025 (design 025): shell escape. Hands the terminal to a child shell so
+    // the user can run a command or open $EDITOR without leaving the session
+    // or losing the conversation. TRIGGERED ONLY BY A HUMAN KEYSTROKE and
+    // deliberately NOT a ToolRuntime: it never reaches the model, the tool
+    // registry or --tools (025 section 6 trust boundary).
+    auto enter_shell = [&](const std::string& command) {
+        // Same idle gate as the preview pane: the live region and the turn
+        // worker must be quiescent while another program owns the terminal,
+        // and a masked /login prompt must not be interrupted mid-key.
+        if (streaming || compact_running || approval_pending() || secret_input) {
+            screen.commit("[info] shell needs an idle turn · wait or Ctrl-C");
+            return;
+        }
+        close_preview_pane(); // also disables SGR mouse reporting for the child
+        sidebar_focus = false;
+        const char* shell_env = ::getenv("SHELL");
+        const std::string shell = (shell_env && *shell_env) ? shell_env : "/bin/sh";
+        const bool interactive = command.empty();
+        // Bare form = interactive shell (the user types their own commands);
+        // argument form = one-shot, vim's `:!cmd` equivalent.
+        const std::vector<std::string> argv =
+            interactive ? std::vector<std::string>{shell, "-i"}
+                        : std::vector<std::string>{shell, "-c", command};
+        logger->event("shell_escape",
+                      {{"status", "start"}, {"mode", interactive ? "interactive" : "command"}});
+        screen.clear_live();
+        raw.suspend();
+        const std::optional<int> code = run_foreground_shell(argv);
+        // False = the kernel refused the raw re-apply; the tty then stays in
+        // the child's (cooked) mode and key bytes arrive line-buffered. The
+        // frame renderer still works, so we keep running but must say so.
+        const bool reclaimed = raw.resume();
+        // The child may have written anywhere on the screen and left the
+        // cursor unknown: clear the visible area and rebuild our block from
+        // row 0 instead of guessing (025 section 4.2). Conversation history
+        // stays in the terminal scrollback.
+        const char* reset = "\x1b[H\x1b[2J";
+        ::fwrite(reset, 1, std::strlen(reset), stdout);
+        ::fflush(stdout);
+        screen.reset_for_external_output();
+        if (!reclaimed) {
+            screen.commit("[warn] [shell] terminal modes not reclaimed "
+                          "(tty held by another job) · try Ctrl-L, or restart mini-agent");
+            logger->event("shell_escape",
+                          {{"status", "tty_lost"},
+                           {"mode", interactive ? "interactive" : "command"}});
+        }
+        std::string row;
+        if (!code) {
+            row = "[warn] [shell] terminal was not ours to hand over "
+                  "(mini-agent backgrounded?) · nothing ran";
+            logger->event("shell_escape",
+                          {{"status", "unavailable"},
+                           {"mode", interactive ? "interactive" : "command"}});
+        } else {
+            const std::string suffix =
+                interactive ? " · back in the conversation" : " · output is above in scrollback";
+            row = "[shell] exit " + std::to_string(*code) + suffix + " · Ctrl-L redraws";
+            logger->event("shell_escape", {{"status", *code == 0 ? "ok" : "failed"},
+                                           {"mode", interactive ? "interactive" : "command"},
+                                           {"exit", std::to_string(*code)}});
+        }
+        screen.commit(row);
+    };
     // v7 (design 013 §5.4): any persisting command auto-creates the default
     // profile when none exists, keeping first-run friction at zero. The
     // caller edits the profile and then refreshes current.
@@ -820,6 +884,7 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
         decltype(start_models_fetch)& start_models_fetch;
         decltype(maybe_autofetch_models)& maybe_autofetch_models;
         decltype(open_preview_pane)& open_preview_pane;
+        decltype(enter_shell)& enter_shell;
         decltype(ensure_default_profile)& ensure_default_profile;
         decltype(active_profile_for_edit)& active_profile_for_edit;
         decltype(select_model)& select_model;
@@ -837,7 +902,7 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
         decltype(approval_policy)& approval_policy;
         decltype(worker)& worker;
         decltype(exiting)& exiting;
-    } slash_ctx{screen, config, session, store, options, cols_now, composer, cursor, last_user, pending, history, hist_pos, history_draft, make_logger, logger, active_session_id, temp_mode, secret_input, secret_field, models_running, models_done, models_result, models_worker, model_menu_open, model_choices, model_choice_targets, models_fingerprint, models_start, model_caps, reasoning_menu_open, reasoning_choices, tab_state, probe_running, probe_done, probe_result, probe_worker, compact_running, compact_done, compact_result, compact_worker, auth, auth_probes, session_ids, session_ids_stale, refresh_session_ids, streaming, last_prompt_chars, pressure_hint_consumed, status_reasoning_seen, provider_name_list, caps_for_model, effective_window, context_reading, maybe_pressure_hint, reset_usage_readings, switch_active_profile, turn_start, last_ctrl_c, show_sysinfo, show_sidebar, sidebar_running, sidebar_stale, sidebar_focus, sidebar_sel, sidebar_result, sidebar_done, sidebar_browse, sidebar_worker, preview_pane, set_preview_mouse, close_preview_pane, approval_expanded, tools_active, panel_tool_rows, drain_tool_events, approval_pending, answer_approval, start_turn, save_and_report, start_sidebar, enter_sidebar_dir, start_models_fetch, maybe_autofetch_models, open_preview_pane, ensure_default_profile, active_profile_for_edit, select_model, bridge, abort_requested, turn_done, result, reasoning_live, approval_abort, session_allowed_tools, session_allowed_mutex, config_snapshot, max_tool_rounds, tool_registry, approval_policy, worker, exiting};
+    } slash_ctx{screen, config, session, store, options, cols_now, composer, cursor, last_user, pending, history, hist_pos, history_draft, make_logger, logger, active_session_id, temp_mode, secret_input, secret_field, models_running, models_done, models_result, models_worker, model_menu_open, model_choices, model_choice_targets, models_fingerprint, models_start, model_caps, reasoning_menu_open, reasoning_choices, tab_state, probe_running, probe_done, probe_result, probe_worker, compact_running, compact_done, compact_result, compact_worker, auth, auth_probes, session_ids, session_ids_stale, refresh_session_ids, streaming, last_prompt_chars, pressure_hint_consumed, status_reasoning_seen, provider_name_list, caps_for_model, effective_window, context_reading, maybe_pressure_hint, reset_usage_readings, switch_active_profile, turn_start, last_ctrl_c, show_sysinfo, show_sidebar, sidebar_running, sidebar_stale, sidebar_focus, sidebar_sel, sidebar_result, sidebar_done, sidebar_browse, sidebar_worker, preview_pane, set_preview_mouse, close_preview_pane, approval_expanded, tools_active, panel_tool_rows, drain_tool_events, approval_pending, answer_approval, start_turn, save_and_report, start_sidebar, enter_sidebar_dir, start_models_fetch, maybe_autofetch_models, open_preview_pane, enter_shell, ensure_default_profile, active_profile_for_edit, select_model, bridge, abort_requested, turn_done, result, reasoning_live, approval_abort, session_allowed_tools, session_allowed_mutex, config_snapshot, max_tool_rounds, tool_registry, approval_policy, worker, exiting};
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif

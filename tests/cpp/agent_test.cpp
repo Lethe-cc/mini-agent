@@ -1007,9 +1007,9 @@ void test_highlight_in_render() {
 void test_tui_helpers() {
     // slash registry & prefix matching
     auto matches = mini_agent::tui::slash_matches("/s");
-    check(matches.size() == 4 && matches[0] == "/session" && matches[1] == "/sessions" &&
-              matches[2] == "/sidebar" && matches[3] == "/sysinfo",
-          "prefix /s matches session/sessions/sidebar/sysinfo (v4.13)");
+    check(matches.size() == 5 && matches[0] == "/session" && matches[1] == "/sessions" &&
+              matches[2] == "/shell" && matches[3] == "/sidebar" && matches[4] == "/sysinfo",
+          "prefix /s matches session/sessions/shell/sidebar/sysinfo (025)");
     check(mini_agent::tui::slash_matches("/").size() == mini_agent::tui::slash_commands().size(),
           "bare / matches all commands");
     check(mini_agent::tui::slash_matches("hello").empty(), "non-slash ignored");

@@ -35,6 +35,8 @@
 | 021：MCP 全能力客户端（cxxmcp 迁移） | **随 `feature/cxxmcp` 分支交付**（dev 上仅存本索引行；正文 `021-mcp-full-client.md` 与 ADR 010 在该分支，合并时以其索引行为准；2026-11-24 dev 侧临时去链接以恢复基线检查） | 维护者方向"resources/prompts/sampling/elicitation/tasks/追新版本"推翻 008/ADR005 的 tools-only 裁剪；提议引入 cxxmcp 取代自写 MCP 三层（M0 spike 否决门 → M1 双轨底座替换 → M2 能力分期 → M3 收尾）；依赖批准前提与开放问题 Q1–Q4；关联 ADR 010（取代 005、修订 002，正文同在 `feature/cxxmcp`） |
 | [023：TUI 输入历史统一与斜杠命令持久化（P1+P2）](023-input-history.md) | 已实现（2026-11-23 实现、2026-11-24 因编号冲突自 022 改号为 023，dev 分支）；待人工评审 | ↑/↓ 统一收录脱敏斜杠行（`/login` key 剥离、`/exit` 不记录），会话切换保留；斜杠行持久化 `input_history`（session 根父目录，0600、cap 200、原子写）跨重启召回；修订 007 §5.6 规则 3；P3 前缀过滤召回明确不做；验证见其 §8（四 preset + tidy/ASan/UBSan + pty 全过；编号 022 已由 `feature/cxxmcp` 的 M2 能力设计占用） |
 
+| [025：Shell escape（临时把终端交给子 shell）](025-shell-escape.md) | 已实现（2026-12-13；agent_test `/s` 前缀用例 + pty TUI 冒烟 025 段 9 断言 + CLI 冒烟 + fast 门禁通过，验证见其 §8）；待人工评审 | `/shell [cmd]` 与 `Ctrl-Z` 把终端前景进程组交给子 shell（vim/emacs/less 可用），退出后收回并重绘帧；不注册为模型工具（ADR 006 之外的信任边界）、不改 session/config schema、不引入 alternate screen（ADR 003 保留）、零新依赖；常驻持久 shell 与进程内分屏明确不做 |
+
 0.4 将目标平台收敛为 Linux 与 macOS，删除了全部 Windows/MSVC 配置、命令示例与 CI 矩阵；取舍、迁移步骤与完整验证表见 [006](006-drop-windows-support.md)。上表 001–005 中保留的 Windows 相关文字属于当时的真实验证记录，**不代表当前仍支持该平台**；其中描述*当前配置*的段落已就地标注 0.4 变更并回链 006。[005](005-macos-verification.md) 中标为未执行的 Rust 完整门禁与 clang-tidy 正路径，已在 0.4 轮真实跑通并附反证，详见 006 第 8 节。
 
 0.5 进一步将目标平台收敛为**仅 Linux**（**破坏性变更**）：`dev`/`release` preset 与非 Linux 回退已移除，非 Linux 主机在门禁脚本与 CMake configure 两层明确拒绝；取舍、迁移步骤与验证表见 [024](024-drop-macos-support.md)。005/006 及各语言文档中保留的 macOS 相关文字属于当时的真实验证记录，**不代表当前仍支持该平台**；其中描述*当前配置*的段落已就地标注 0.5 变更并回链 024。

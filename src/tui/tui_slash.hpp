@@ -40,12 +40,13 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
             S.screen.commit("          /version (build identity: version · commit · built)");
             S.screen.commit("          /sidebar on|off (tree + changed files)");
             S.screen.commit("          /preview <path> (show a file; .md renders)");
+            S.screen.commit("          /shell [cmd] (leave the terminal to a shell)");
             S.screen.commit("          /exit");
             S.screen.commit("Each of /provider /login /model saves on its own;");
             S.screen.commit("configure them in any order, any number of sittings.");
             S.screen.commit("prompt: ?=unconfigured/unverified · ~=checking · >=ok");
             S.screen.commit("        !=key rejected · x=provider unreachable");
-            S.screen.commit("Enter sends · Enter queues while streaming");
+            S.screen.commit("Enter sends · Enter queues while streaming · Ctrl-Z shell");
             return true;
         }
         if (line.rfind("/login", 0) == 0) {
@@ -862,6 +863,13 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
                 return true;
             }
             S.open_preview_pane(std::string(arg));
+            return true;
+        }
+        if (line.rfind("/shell", 0) == 0) {
+            // 025: hand the terminal to a child shell. Bare form opens an
+            // interactive shell; an argument runs it once through
+            // `$SHELL -c` and returns. Never a model-visible tool (025 §6).
+            S.enter_shell(std::string(arg_of(line)));
             return true;
         }
         if (line == "/tools") {

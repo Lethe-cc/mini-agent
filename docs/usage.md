@@ -56,6 +56,7 @@ cmake --install build/linux-gcc-debug     # ~/.local/bin/mini-agent
 - 侧栏：`/sidebar on` 看当前目录 + git 改动；Ctrl-F 聚焦后是单级浏览器：↑/↓ 选择、Enter 进入目录（`.`/`..` 导航）或插入文件、`i` 插入选中项（含目录）给模型、`p` 预览。预览 pane 里滚轮/↑↓ 滚动、Shift+拖拽复制、Esc 关闭。
 - `/preview <path>`：给人看的文件预览（不进模型上下文）。018 起是**可关可滚的预览 pane**：↑/↓/PgUp/PgDn 滚动、Esc 关闭，转录只留 open/closed 标记，不再灌几百行正文；侧栏 `p` 同样开 pane。回合流式期间不开（提示等空闲）。
 - 编辑审批看 diff：`+`绿/`-`红，批准即按预览落盘（执行前重读校验，不一致即拒绝）。
+- **想离开终端做点别的（025）**：按 `Ctrl-Z` 或输 `/shell` 把终端交给一个真正的 shell——跑 `git status`、开 `vim`/`emacs`/`less`/`htop` 都行，作业控制正常（子 shell 里 Ctrl-C/Ctrl-Z 打的是它自己的作业）。输入 `exit` 回到对话，退出码会回报一行。只想跑一条命令就回来：`/shell ls -la`（输出留在终端 scrollback，不进对话也不进模型上下文）。需回合空闲（流式/审批中被拒）。与 `run_bash` 的区别：这条路只有**坐在终端前的人**能触发，模型看不见它，因此不经审批门。
 
 ## 6. 会话管理
 
@@ -86,7 +87,8 @@ mini-agent session prune --older-than 30 [--dry-run]             ← 清理久�
   - TUI 里改了配置"没生效"→ 先 `env | grep MINI_AGENT`，env 覆盖恒赢；
   - 401/403 → 密钥问题（`!`），重试无意义，`/login` 重录；
   - 工具列表缺 MCP 工具 → `/tools` 强制握手重列，`/mcp` 看 server 清单；`MINI_AGENT_NO_MCP=1` 是全禁开关；
-  - 中断：Ctrl-C/Esc 断当前回合（历史保留），二次 Ctrl-C 或 Ctrl-D 退出。
+  - 中断：Ctrl-C/Esc 断当前回合（历史保留），二次 Ctrl-C 或 Ctrl-D 退出；
+  - shell escape 返回后画面错位 → `Ctrl-L` 强制重绘（对话一直在终端 scrollback 里）。
 
 ## 8. 延伸阅读
 

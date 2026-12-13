@@ -62,6 +62,8 @@ pty 支持 `--grep <标签>` 只门禁匹配断言；等待已自适应（勿改
 - **侧栏高亮检测**：用 `\x1b[27m`（反显重置），不是 `\x1b[7m`（composer 光标也用反显）。
 - **git 路径**：status 输出相对仓库根，非 workspace；workspace 为子目录时需对仓库根解析。
 - **C++ 拆文件**：新 TU 需显式 POSIX 头（fcntl/unistd 等），不靠传递包含。
+- **终端前景交接（025 shell escape）**：`tcsetpgrp` 切到非前景组会触发 SIGTTOU（默认动作是停住我们自己）→ 切换期间必须 `signal(SIGTTOU, SIG_IGN)`，否则进程停在交出终端那一步，waitpid/收回都不执行，父 shell 拿到一个 raw 模式的 tty。**收回终端要在 `raw.resume()` 之前**：仍在背景组里时 `tcsetattr` 返回 EIO，会话看起来活着但按键全无反应。子进程需把 SIGINT 等复位 `SIG_DFL`（我们的 `SIG_IGN` 会跨 exec 继承）。
+- **pty 断言的列合成**：侧栏开启后每行都带右列（`... | workspace`），行尾匹配会失效；按内容列判断要用行首（`startswith("> z ")`），别用 `endswith`。
 
 ## 6. 当前状态与剩余工作
 

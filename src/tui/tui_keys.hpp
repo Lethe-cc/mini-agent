@@ -73,6 +73,8 @@ LoopCtl dispatch_input_impl(Ctx& S, const char* buf, ssize_t n) {
                 }
             } else if (c == 0x04) { // Ctrl-D
                 return LoopCtl::Exit;
+            } else if (c == 0x1A) { // Ctrl-Z: 025 shell escape (idle-gated inside)
+                S.enter_shell(std::string());
             } else if (c == 0x0C) { // Ctrl-L
                 S.screen.clear_live();
             } else if (c == 0x06 && S.show_sidebar) { // Ctrl-F: sidebar focus (v4.14)

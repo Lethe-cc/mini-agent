@@ -2,13 +2,17 @@
 // Internal TUI screen/terminal layer (design 019 P3): RawMode, term size,
 // SGR tint, LiveScreen frame renderer, ANSI paragraph split, steady_now.
 // Moved verbatim from tui.cpp; included only by tui.cpp (single TU).
+#include <cerrno>
 #include <chrono>
+#include <csignal>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -17,16 +21,16 @@
 namespace mini_agent::tui {
 class RawMode {
   public:
-    explicit RawMode(int fd) {
-        if (::tcgetattr(fd, &saved_) == 0) {
-            struct termios raw = saved_;
-            raw.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO | ISIG);
+    explicit RawMode(int fd) : fd_(fd) {
+        if (::tcgetattr(fd_, &saved_) == 0) {
+            raw_ = saved_;
+            raw_.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO | ISIG);
             // ISIG off: ^C/^D arrive as 0x03/0x04 bytes for our keymap
             // (design 007 section 5.6); SIGINT is ignored at entry anyway.
-            raw.c_iflag &= ~static_cast<tcflag_t>(ICRNL); // we see \r ourselves
-            raw.c_cc[VMIN] = 1;
-            raw.c_cc[VTIME] = 0;
-            active_ = ::tcsetattr(fd, TCSANOW, &raw) == 0;
+            raw_.c_iflag &= ~static_cast<tcflag_t>(ICRNL); // we see \r ourselves
+            raw_.c_cc[VMIN] = 1;
+            raw_.c_cc[VTIME] = 0;
+            active_ = ::tcsetattr(fd_, TCSANOW, &raw_) == 0;
         }
     }
     ~RawMode() {
@@ -35,11 +39,111 @@ class RawMode {
     }
     RawMode(const RawMode&) = delete;
     RawMode& operator=(const RawMode&) = delete;
+    // 025 shell escape: hand the terminal back to a child, then reclaim it.
+    // suspend() restores the entry snapshot (cooked, signals on) so the child
+    // gets a normal interactive tty; resume() re-applies OUR raw config rather
+    // than reading the current termios -- a child that left the tty dirty
+    // (`stty -echo`, a killed vim) cannot poison the session's later frames.
+    void suspend() {
+        if (active_)
+            ::tcsetattr(fd_, TCSANOW, &saved_);
+    }
+    // Returns false when the kernel rejected the change -- typically EIO
+    // because the terminal is not ours yet (025: reclaim the foreground
+    // process group BEFORE calling this, see run_foreground_shell). Retries
+    // the EINTR case (a handler firing mid-ioctl) once.
+    bool resume() {
+        if (!active_)
+            return false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (::tcsetattr(fd_, TCSANOW, &raw_) == 0)
+                return true;
+            if (errno != EINTR)
+                break;
+        }
+        return false;
+    }
 
   private:
+    int fd_ = STDIN_FILENO;
     struct termios saved_{};
+    struct termios raw_{};
     bool active_ = false;
 };
+
+// 025 (design 025): run argv as the terminal's FOREGROUND process group and
+// block until it exits, so a child TUI (vim, less, htop) and its own job
+// control work unmodified. The caller must have suspended raw mode first.
+// Returns the exit code (128+signo when killed by a signal, shell convention)
+// or nullopt when the child could not be started or the terminal was not
+// ours to hand over (a backgrounded mini-agent must not do a foreground
+// switch: it would stop on SIGTTOU instead).
+inline std::optional<int> run_foreground_shell(const std::vector<std::string>& argv) {
+    const int fd = STDIN_FILENO;
+    if (!::isatty(fd) || ::getpgrp() != ::tcgetpgrp(fd) || argv.empty()) {
+        return std::nullopt;
+    }
+    std::vector<char*> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (const auto& arg : argv)
+        cargv.push_back(const_cast<char*>(arg.c_str()));
+    cargv.push_back(nullptr);
+
+    ::pid_t pid = ::fork();
+    if (pid < 0) {
+        return std::nullopt;
+    }
+    if (pid == 0) {
+        ::setpgid(0, 0);
+        // run_loop installs SIG_IGN for SIGINT (007 5.6: ^C must reach our
+        // keymap as a byte). Ignored dispositions are INHERITED across
+        // execvp, which would leave Ctrl-C dead inside the child.
+        for (const int sig : {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGCHLD, SIGHUP})
+            ::signal(sig, SIG_DFL);
+        ::execvp(cargv[0], cargv.data());
+        ::_exit(127); // exec failed: shell convention
+    }
+    ::setpgid(pid, pid); // parent racing the child's setpgid; EACCES is fine
+    // Job-control switch (the vim/less recipe): tcsetpgrp to a NON-foreground
+    // group raises SIGTTOU, whose default disposition stops us -- while
+    // stopped, the reclaim after waitpid never runs and the parent shell
+    // inherits the tty with the session left raw (2026-12-13 pty-smoke
+    // diagnosis: EIO on resume, composer dead after the first escape).
+    // Ignore it across each switch, restore the disposition right after.
+    auto tcsetpgrp_guarded = [fd](::pid_t pg) {
+        void (*prev)(int) = ::signal(SIGTTOU, SIG_IGN);
+        const int rc = ::tcsetpgrp(fd, pg);
+        const int saved_errno = errno;
+        ::signal(SIGTTOU, prev);
+        errno = saved_errno;
+        return rc;
+    };
+    // A failed handover means the terminal is not ours to give, so the child
+    // could only ever run as a BACKGROUND group: its first tty read would stop
+    // it on SIGTTIN, and a stopped job is worse than no job. Abandon instead.
+    if (tcsetpgrp_guarded(pid) != 0) {
+        ::kill(pid, SIGKILL);
+        int discard = 0;
+        while (::waitpid(pid, &discard, 0) < 0 && errno == EINTR) {
+        }
+        return std::nullopt;
+    }
+    int status = 0;
+    for (;;) {
+        const ::pid_t r = ::waitpid(pid, &status, 0);
+        if (r == pid)
+            break;
+        if (r < 0 && errno == EINTR)
+            continue; // our own signal handlers (none block here) may interrupt
+        break;        // unexpected waitpid error: stop waiting, reclaim tty
+    }
+    tcsetpgrp_guarded(::getpgrp()); // always reclaim, whatever the exit was
+    if (WIFEXITED(status))
+        return WEXITSTATUS(status);
+    if (WIFSIGNALED(status))
+        return 128 + WTERMSIG(status);
+    return std::nullopt; // waitpid failed without a status: report as not run
+}
 
 inline int term_columns() {
     struct winsize ws{};
@@ -316,6 +420,23 @@ class LiveScreen {
         ::fflush(stdout);
         live_rows_ = content.size();
         prev_rows_ = std::move(content);
+    }
+
+    // 025 (design 025 §4.2): forget every frame-accounting fact after an
+    // external program owned the terminal. The child may have written any
+    // number of rows and left the cursor anywhere, so live_rows_/prev_rows_
+    // (the diff baseline) and block_top_ (the bottom anchor) are unusable;
+    // recomputing them from the child's output is exactly the cursor-guessing
+    // that produced the 2026-11-01 duplicate-row class of bugs. The caller
+    // emits the screen-clear sequence (after raw.resume()), then calls this;
+    // the next commit()/render() rebuilds the block under the 5.6 rule 2
+    // invariants with no facts inherited from the child.
+    void reset_for_external_output() {
+        inputs_cached_ = false;
+        live_rows_ = 0;
+        block_top_ = 0;
+        last_frame_.clear();
+        prev_rows_.clear();
     }
 
     void clear_live() {

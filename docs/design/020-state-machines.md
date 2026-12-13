@@ -2,7 +2,7 @@
 
 ## 文档状态
 
-- 状态：**草案 / 待人工评审**（2026-11-20）。把散落在 007/008/010/013/017/018、
+- 状态：**草案 / 待人工评审**（2026-11-20；2026-12-13 追加 §5.5 终端所有权，来自 [025](025-shell-escape.md)）。把散落在 007/008/010/013/017/018、
   architecture.md、ADR 001/006 与 `tui.hpp`/`tui_bridge.hpp`/`loop.cpp` 的状态流转
   集中为单一权威描述；不改变任何行为。图均用 PlantUML。
 - 核对基线：main `3e3cbff`。代码缝：`ConnState`/`AuthProbe`/`connection_state`
@@ -104,6 +104,27 @@ Open --> Closed : Esc / Ctrl-C / Enter(关闭后发送) / 菜单接管
 Closed --> Closed : streaming/approval/compact 期间拒绝打开
 @enduml
 ```
+
+## 5.5 终端所有权（025 shell escape）
+
+```plantuml
+@startuml terminal-ownership
+title 终端前景进程组归属（025）
+state "mini-agent 持有\n(raw mode, fg=self)" As Own
+state "子 shell 持有\n(cooked mode, fg=child)" As Child
+Own --> Child : /shell 或 Ctrl-Z（空闲门控）\nclear_live + raw.suspend + tcsetpgrp(child)
+Child --> Own : 子进程退出\nwaitpid + tcsetpgrp(self) + raw.resume
+Child --> Child : 子 shell 内作业（vim/fg/bg）\nCtrl-C/Ctrl-Z 作用于子作业
+note right of Child
+  tcsetpgrp 切换期间 SIGTTOU 必须置 IGN
+  （默认动作停住我们自己，收回不会执行）
+  收回必须在 raw.resume 之前：背景组里
+  tcsetattr 返回 EIO，按键全失效
+end note
+@enduml
+```
+
+进入/退出都不改 session 与 composer 状态；返回后 `reset_for_external_output` + 清可视区重建 live 块。
 
 ## 6. session 生命周期（ADR 001）
 
