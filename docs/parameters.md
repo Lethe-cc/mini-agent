@@ -322,7 +322,7 @@ Tab 补全：`/login ` 补档案名，`/model ` 补聚合菜单里的（限定�
 | `/compact` | — | 会话历史 | 手动上下文压缩（[设计 015](design/015-context-compact.md) + [017](design/017-context-management.md)）：需回合空闲、≥2 条非系统消息、且摘要区非空（历史整体落在保留尾部预算内时 no-op）；先写原始转录备份 `<id>.pre-compact.json`（0600、仅留最新、备份失败即中止）；切点保留尾部（近期 user 消息 ≤20k 估算 + 最后一轮完整问答，回合边界切、不孤儿 tool_result）；摘要区先机械剪枝旧 tool output（保护窗 4 条逐字不动；重复结果留最新全文）；结构化迭代摘要（旧摘要作 previous-summary 合并；模板校验不过 NUDGE 重试一次）；成功后历史 = 系统提示 + 标记摘要 + 保留尾部；失败/中断历史不动；有损操作，日志仅元数据（before/after/pruned/retained/nudged） |
 | `/cwd` | `[path]` | 会话戳 | 查询/重绑 workspace（须为已存在目录）；重绑会话戳、系统提示、工具注册表与侧栏 |
 | `/preview` | `<path>` | — | workspace 内文件预览（`.md` 渲染；不进模型上下文，v5）。**018 起开预览 pane**：正文只在 live 区（可滚、Esc 关），转录仅 open/closed 两行标记；streaming/compact/审批等待时门控拒绝 |
-| `/shell` | `[cmd]` | — | **025 shell escape**：把终端临时交给子 shell，用于跑本地命令或打开 `$EDITOR`（vim/emacs/less 可用），不必退出会话或另开终端。无参数 = 交互 shell（`$SHELL -i`，输入 `exit` 返回）；带参数 = `$SHELL -c "<cmd>"` 跑一次即返回（vim `:!cmd` 语义）。需回合空闲（streaming/compact/审批/掩码输入时拒绝）。返回后清可视区重建 live 块（对话留在终端 scrollback），并回报退出码。子 shell 输出**不进 session、不进模型上下文、不写日志正文**；`Ctrl-Z` 是等价的快捷键。非模型工具（不经 `--tools`/审批，见 [设计 025](design/025-shell-escape.md) §6） |
+| `/shell` | `[cmd]` | — | **025 shell escape**：把终端临时交给子 shell，用于跑本地命令或打开 `$EDITOR`（vim/emacs/less 可用），不必退出会话或另开终端。无参数 = 交互 shell（`$SHELL -i`，输入 `exit` 返回）；带参数 = `$SHELL -c "<cmd>"` 跑一次即返回（vim `:!cmd` 语义）。需回合空闲（streaming/compact/审批/掩码输入时拒绝）。返回后在子进程光标处原地重建 live 块（ESC[6n 定位，**不清屏**，命令输出留在屏上；终端不回应时才清屏兜底），并回报退出码。子 shell 输出**不进 session、不进模型上下文、不写日志正文**；`Ctrl-Z` 是等价的快捷键。非模型工具（不经 `--tools`/审批，见 [设计 025](design/025-shell-escape.md) §6） |
 | `/exit` | — | — | 保存并退出（temp 丢弃） |
 
 ### 5.3 审批与工具

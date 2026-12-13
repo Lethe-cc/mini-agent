@@ -655,8 +655,7 @@ def main():
     sh_out = strip_csi(read_all(fd, 2.0))
     expect("shell-escape-marker" in sh_out,
            "025 child command output reaches the terminal while it owns it")
-    expect("[shell] exit 0" in sh_out and "scrollback" in sh_out,
-           "025 one-shot escape reports the exit code and returns")
+    expect("[shell] exit 0" in sh_out, "025 one-shot escape reports the exit code and returns")
     expect("You: /shell" not in sh_out, "025 escape never becomes a chat turn")
     # Raw mode must be back: type one character and expect it to land in the
     # composer as a live echo (a tty left cooked would swallow it until Enter,

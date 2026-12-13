@@ -5,12 +5,15 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -423,18 +426,20 @@ class LiveScreen {
     }
 
     // 025 (design 025 §4.2): forget every frame-accounting fact after an
-    // external program owned the terminal. The child may have written any
-    // number of rows and left the cursor anywhere, so live_rows_/prev_rows_
-    // (the diff baseline) and block_top_ (the bottom anchor) are unusable;
-    // recomputing them from the child's output is exactly the cursor-guessing
-    // that produced the 2026-11-01 duplicate-row class of bugs. The caller
-    // emits the screen-clear sequence (after raw.resume()), then calls this;
-    // the next commit()/render() rebuilds the block under the 5.6 rule 2
-    // invariants with no facts inherited from the child.
-    void reset_for_external_output() {
+    // external program owned the terminal. live_rows_/prev_rows_ (the diff
+    // baseline) are unusable, and so is the block anchor -- but the anchor is
+    // recoverable WITHOUT clearing the screen when the terminal answers a
+    // cursor position report: `cursor_row` is the row (0-based, top of screen
+    // = 0) the child left the cursor on, and the next frame emits no
+    // cursor-up, so the block rebuild starts exactly there and the child's
+    // output stays visible above it (clearing erased `ls` results -- the
+    // maintainer caught this, 2026-12-13). Callers that could not learn the
+    // row (terminal never answered ESC[6n) pass 0 after their own ESC[H
+    // ESC[2J, which makes row 0 the truth. No output here.
+    void reset_for_external_output(std::size_t cursor_row = 0) {
         inputs_cached_ = false;
         live_rows_ = 0;
-        block_top_ = 0;
+        block_top_ = cursor_row;
         last_frame_.clear();
         prev_rows_.clear();
     }
@@ -545,5 +550,64 @@ inline std::vector<std::string> split_ansi_paragraphs(const std::string& rendere
 
 inline std::chrono::steady_clock::time_point steady_now() {
     return std::chrono::steady_clock::now();
+}
+
+// 025: cursor position report (DECUSR, ESC[6n -> ESC[<row>;<col>R). After a
+// child shell exits we know the cursor row this way instead of clearing the
+// screen (clearing erased the `ls` output the escape just produced). Returns
+// the 0-based row, or nullopt when the terminal did not answer within the
+// budget (raw mode must already be resumed; drains only the reply bytes).
+// No terminal emulator sits behind a test pty, so callers need a fallback.
+inline std::optional<std::size_t> query_cursor_row(std::size_t rows) {
+    const char* req = "\x1b[6n";
+    ::fwrite(req, 1, std::strlen(req), stdout);
+    ::fflush(stdout);
+    char buf[64];
+    std::size_t len = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    bool head = false;     // saw the reply head ESC [ at `start`
+    std::size_t start = 0; // reply head (ESC) index inside buf
+    std::size_t end = 0;   // reply 'R' index inside buf
+    bool full = false;
+    while (std::chrono::steady_clock::now() < deadline && len < sizeof(buf)) {
+        struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
+        const int ready = ::poll(&pfd, 1, 20);
+        if (ready <= 0)
+            continue;
+        const ssize_t n = ::read(STDIN_FILENO, buf + len, sizeof(buf) - len);
+        if (n <= 0)
+            break;
+        const std::size_t prev = len;
+        len += static_cast<std::size_t>(n);
+        // Scan only the NEW bytes for the terminator (typed junk may precede
+        // the reply; a CSI sequence straddles read boundaries).
+        for (std::size_t k = prev; k < len; ++k) {
+            if (!head && buf[k] == '\x1b') {
+                // accept ESC [ ... R; the '[' check follows in-order since
+                // terminals emit the two bytes together
+                start = k;
+                head = true;
+            } else if (head && buf[k] == 'R') {
+                end = k;
+                full = true;
+                break;
+            }
+        }
+        if (full)
+            break;
+    }
+    if (!full || end <= start + 2 || buf[start + 1] != '[')
+        return std::nullopt;
+    const std::string_view body(buf + start + 2, end - start - 2);
+    const auto semi = body.find(';');
+    if (semi == std::string_view::npos || semi == 0)
+        return std::nullopt;
+    for (std::size_t k = 0; k < body.size(); ++k)
+        if (k != semi && !(body[k] >= '0' && body[k] <= '9'))
+            return std::nullopt;
+    const long row = std::strtol(std::string(body.substr(0, semi)).c_str(), nullptr, 10);
+    if (row < 1 || static_cast<std::size_t>(row) > rows)
+        return std::nullopt;
+    return static_cast<std::size_t>(row) - 1;
 }
 } // namespace mini_agent::tui

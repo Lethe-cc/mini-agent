@@ -703,14 +703,21 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
         // the child's (cooked) mode and key bytes arrive line-buffered. The
         // frame renderer still works, so we keep running but must say so.
         const bool reclaimed = raw.resume();
-        // The child may have written anywhere on the screen and left the
-        // cursor unknown: clear the visible area and rebuild our block from
-        // row 0 instead of guessing (025 section 4.2). Conversation history
-        // stays in the terminal scrollback.
-        const char* reset = "\x1b[H\x1b[2J";
-        ::fwrite(reset, 1, std::strlen(reset), stdout);
-        ::fflush(stdout);
-        screen.reset_for_external_output();
+        // 025 (2026-12-13 maintainer fix): do NOT clear the screen when the
+        // terminal answers a cursor position report -- the escape's whole
+        // point for `/shell <cmd>` is to SEE the output. Anchor the rebuilt
+        // block at the cursor row the child left; anything above stays
+        // visible, and frame accounting restarts from a KNOWN row (not a
+        // guess). Only a terminal that never answers ESC[6n (or a lost tty)
+        // falls back to clear + row 0.
+        const std::optional<std::size_t> cpr_row =
+            reclaimed ? query_cursor_row(static_cast<std::size_t>(term_rows())) : std::nullopt;
+        if (!cpr_row) {
+            const char* reset = "\x1b[H\x1b[2J";
+            ::fwrite(reset, 1, std::strlen(reset), stdout);
+            ::fflush(stdout);
+        }
+        screen.reset_for_external_output(cpr_row.value_or(0));
         if (!reclaimed) {
             screen.commit("[warn] [shell] terminal modes not reclaimed "
                           "(tty held by another job) · try Ctrl-L, or restart mini-agent");
@@ -727,7 +734,7 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                            {"mode", interactive ? "interactive" : "command"}});
         } else {
             const std::string suffix =
-                interactive ? " · back in the conversation" : " · output is above in scrollback";
+                interactive ? " · back in the conversation" : " · output stays above";
             row = "[shell] exit " + std::to_string(*code) + suffix + " · Ctrl-L redraws";
             logger->event("shell_escape", {{"status", *code == 0 ? "ok" : "failed"},
                                            {"mode", interactive ? "interactive" : "command"},

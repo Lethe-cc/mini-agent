@@ -64,9 +64,9 @@ TUI 占用终端期间，用户无法执行本地命令或打开 `$EDITOR`。现
 - `live_rows_` / `prev_rows_`：差分重绘的基线；
 - `block_top_`：底部锚定的 live 块起始行。
 
-[018](018-preview-pane.md) 之所以不涉及此处，是因为它从不让其他程序碰终端。**选定做法**：返回后执行"确定性复位"——`tcsetattr` 恢复 raw → 输出 `\x1b[H\x1b[2J`（光标归位 + 清可视区，历史仍在终端 scrollback，符合 ADR 003 的内联语义）→ `LiveScreen::reset_for_external_output()` 清空私有量并置 `block_top_ = 0` → `commit()` 一行退出标记 → 正常 `render()` 重新在底部建块。复位后首帧的记账完全由我们自己产生，不依赖对子进程输出的推算，因此规则 2 的不变量从头重新成立。
+[018](018-preview-pane.md) 之所以不涉及此处，是因为它从不让其他程序碰终端。**选定做法**（2026-12-13 修订，见 D1）：返回后 `tcsetattr` 恢复 raw → 向终端发 **ESC[6n 光标位置报告**，把子进程留下的光标行作为 `block_top_` 的真实值（`query_cursor_row`，300ms 预算）→ `LiveScreen::reset_for_external_output(row)` 清差分基线、锚定该行 → `commit()` 一行退出标记 → 正常 `render()` 从该锚点向下重建块。**不清屏**：`/shell ls -la` 的输出、乃至子 shell 里已经滚出的内容都留在原位，块放不下时由底部锚定逻辑自然把上方内容滚进终端 scrollback——这正是 shell 自己的prompt行为。首帧记账同样完全由我们自己产生，因此规则 2 的不变量从头重新成立。终端不回应 ESC[6n（罕见，或 tty 已丢）才退回清屏 + 行 0 的老路径。
 
-被否的替代：尝试"保留子进程输出后继续差分"（要求推算未知光标位置，正是历史上出现过重复行缺陷的那类风险，见 [agent-handbook 陷阱清单](../agent-handbook.md)）；或改用 alternate screen 隔离（直接推翻 ADR 003，且丢失 scrollback）。
+被否的替代（首版曾选"返回即清屏"，2026-12-13 维护者实测否决：`/shell ls -la` 刚跑完输出就被擦掉，且多数终端 `\x1b[2J` 不会把它压入 scrollback——"output is above in scrollback" 的承诺不成立）：向未知处硬猜光标位置继续差分（历史上重复行缺陷的同源风险，见 [agent-handbook 陷阱清单](../agent-handbook.md)）；或改用 alternate screen 隔离（直接推翻 ADR 003，且丢失 scrollback）。
 
 ## 5. 详细设计
 
@@ -155,11 +155,11 @@ end note
 
 ## 9. 实现偏差与已知限制
 
-- **D1（有意取舍）返回时清可视区**：实现按 §4.2 输出 `\x1b[H\x1b[2J` 后重建 live 块，因此屏幕上看不到 escape 前的对话（仍完整留在终端 scrollback，Shift+PageUp 回看），退出行也提示了这一点。原因：不推算子进程留下的未知光标位置，才能保证 007 §5.6 规则 2 的记账从第一帧起正确。若维护者更希望"返回后仍看到最近对话"，替代方案是重打最近 N 行转录，代价是 scrollback 里出现重复副本。
+- **D1（首版缺陷，2026-12-13 维护者实测发现并已修复）返回曾清可视区**：首版按"确定性复位=清屏重画"实现，`/shell ls -la` 的输出在返回瞬间被 `\x1b[H\x1b[2J` 擦掉（多数终端不会把它压入 scrollback，退出行的"output is above in scrollback"遂成空话）。修复：返回时发 ESC[6n 读取子进程离开的光标行，以之为 `block_top_` 锚点原地重建块，**不清屏**，子进程输出留在原处；块超出屏幕底部时按既有底部锚定逻辑滚动（内容进终端 scrollback，与 shell prompt 行为一致）。仅当终端不回应 ESC[6n 才退回清屏 + 行 0 兜底；测试 pty 无模拟器，恰好覆盖兜底路径，真机覆盖 CPR 路径（人工确认项，§8）。退出行文案同步改为 "output stays above"。
 - **D2 嵌套深度不限制**：子 shell 里再跑 `mini-agent run` 会合法形成多层 raw/suspend 交接（每层各自快照 termios，恢复顺序正确）。未做深度检测。
 - **D3 全屏程序无法自动化断言**：pty 冒烟只验证非交互命令与返回后的帧记账。vim/emacs 的实际渲染需真终端人工确认（§8 标为未执行）。
 - **D4 常驻 shell 未实现**：`/shell` 每次新起进程，**不保留 `cd`/export**；子 shell 里被挂起的作业随该 shell 退出而回收。跨 escape 的持久 shell 属独立设计（需 PTY 分配）。
-- **已知限制**：`Ctrl-Z` 在 escape 期间属于子 shell（正常作业控制语义）；line-mode（非 TTY）无此能力——那里本就没有 raw mode 需要交还。
+- **已知限制**：`Ctrl-Z` 在 escape 期间属于子 shell（正常作业控制语义）；line-mode（非 TTY）无此能力——那里本就没有 raw mode 需要交还。 另：返回瞬间的光标查询窗口（≤300ms）内敲的键会被查询读走丢弃（无法退回 tty），返回后第一下可能要重敲；查询把 ESC[ 到首个 R 之间的字节校验为"数字;数字"才采信，否则走清屏兜底。
 - 剩余风险：某些终端模拟器对全屏程序回还后的 scrollback 处理策略不同，可能造成历史"看起来"错位；属显示层差异，不影响记账正确性。
 
 ## 最终核对

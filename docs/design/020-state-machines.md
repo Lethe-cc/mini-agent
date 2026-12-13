@@ -124,7 +124,7 @@ end note
 @enduml
 ```
 
-进入/退出都不改 session 与 composer 状态；返回后 `reset_for_external_output` + 清可视区重建 live 块。
+进入/退出都不改 session 与 composer 状态；返回后经 ESC[6n 光标定位原地重建 live 块（不清屏，子进程输出留在原处；终端不回应才退回清屏兜底，2026-12-13 修订）。
 
 ## 6. session 生命周期（ADR 001）
 
