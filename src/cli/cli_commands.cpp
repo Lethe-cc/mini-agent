@@ -299,11 +299,20 @@ int cmd_ask(int argc, char** argv) {
         // stdout receives ONLY the reply so it pipes cleanly; deltas go to
         // stdout as they arrive (single writer, no interleaving risk).
         // Tool status lines print to stderr, keeping the stdout contract.
+        // 2026-12-23 fix: same budget signal as the TUI; stderr keeps the
+        // stdout pipe contract clean.
+        bool budget_exhausted = false;
+        turn_options.budget_exhausted_out = &budget_exhausted;
         mini_agent::run_turn(
             chat, provider, question,
             [](std::string_view delta) { std::cout << delta << std::flush; }, cli_abort_requested,
             turn_options);
         std::cout << '\n';
+        if (budget_exhausted)
+            std::cerr << "note: tool round limit reached ("
+                      << config.max_tool_rounds
+                      << "); run another prompt to keep going, or raise "
+                         "max_tool_rounds in config.json\n";
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - started)
                             .count();

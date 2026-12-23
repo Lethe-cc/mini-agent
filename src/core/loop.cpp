@@ -12,14 +12,19 @@ namespace {
 
 // One provider round-trip inside the turn: returns the completion and
 // stages the assistant message (text + any tool_calls) into `staging`.
+// 2026-12-23 fix: the closing (no-tools) round passes strip_tools=true -- if
+// the model STILL answered with tool_calls they can never execute, so the
+// staged message keeps only its text (orphan tool_calls would poison history
+// replay; see run_turn's budget_exhausted).
 CompletionResult ask_provider(Chat& staging, Provider& provider, const std::string& tools_json,
                               const std::function<void(std::string_view)>& on_delta,
-                              const ShouldAbort& should_abort) {
+                              const ShouldAbort& should_abort, bool strip_tools = false) {
     auto result = provider.complete_chat(staging, tools_json, on_delta, should_abort);
     Message assistant;
     assistant.role = Role::Assistant;
     assistant.content = result.text;
-    assistant.tool_calls = result.tool_calls;
+    if (!strip_tools)
+        assistant.tool_calls = result.tool_calls; // copy: caller still reads them
     staging.add(std::move(assistant));
     return result;
 }
@@ -77,6 +82,13 @@ std::string run_turn(Chat& chat, Provider& provider, std::string_view user_input
 
     std::set<std::string> session_allowed; // Approval::AllowSession scope
     std::string final_text;
+    // 2026-12-23 fix: the closing round ran WITHOUT tools advertised, yet the
+    // model answered with tool_calls (live: qwen3.8-flash, content empty, a
+    // pending run_bash) -- the turn ended silently "AI:" blank and the stored
+    // assistant carried orphan tool_calls (no Tool result will ever follow;
+    // strict gateways reject such a history on replay). Track it, strip the
+    // unrunnable calls at staging, and report through budget_exhausted_out.
+    bool budget_exhausted = false;
     // Set when the max-rounds note had to travel as a tail User message
     // (no leading System prompt to fold it into); commit skips this staging
     // index so the note never reaches the stored history.
@@ -114,7 +126,10 @@ std::string run_turn(Chat& chat, Provider& provider, std::string_view user_input
                 limit_note = staging.messages().size() - 1;
             }
         }
-        auto result = ask_provider(staging, provider, tools_for_round, on_delta, abort);
+        // The closing round strips unrunnable tool_calls from the STAGED
+        // message (see ask_provider); non-final rounds stage verbatim.
+        auto result = ask_provider(staging, provider, tools_for_round, on_delta, abort,
+                                   tools_enabled && last_round);
         // v4: last round's prompt_tokens wins (live context reading);
         // completion/total accumulate across rounds (workload reading).
         if (!result.usage.empty()) {
@@ -135,6 +150,14 @@ std::string run_turn(Chat& chat, Provider& provider, std::string_view user_input
         // Without a registry nothing can execute: keep exact v1 semantics
         // and treat any tool_calls the model hallucinated as ignorable.
         if (!tools_enabled || !result.has_tool_calls() || last_round) {
+            if (last_round && tools_enabled && result.has_tool_calls()) {
+                // Closing round: the model still wanted tools but the budget is
+                // gone and they were never advertised. ask_provider already kept
+                // them out of staging (orphan protection); flag it so the UI can
+                // say the turn stopped for a reason (2026-12-23 maintainer
+                // report: a blank "AI:" after a long working turn).
+                budget_exhausted = true;
+            }
             final_text = std::move(result.text);
             break;
         }
@@ -177,6 +200,8 @@ std::string run_turn(Chat& chat, Provider& provider, std::string_view user_input
     }
 
     // Commit: the whole turn lands in the stored chat at once (008 5.2).
+    if (options.budget_exhausted_out)
+        *options.budget_exhausted_out = budget_exhausted; // 2026-12-23 fix
     if (options.usage_out && usage_seen) {
         *options.usage_out = turn_usage; // same commit boundary as history
     }

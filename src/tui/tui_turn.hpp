@@ -28,6 +28,10 @@ struct TurnResult {
     ActualReasoning reasoning;
     int http_status = 0;
     bool network_error = false;
+    // 2026-12-23 fix: run_turn ended with the tool-round budget exhausted and
+    // the model still requesting tools (its closing calls were stripped). The
+    // reply may be empty -- the UI must say WHY the turn stopped.
+    bool budget_exhausted = false;
 };
 
 struct TurnState {

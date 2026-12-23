@@ -1471,9 +1471,12 @@ void test_max_tool_rounds() {
     TurnOptions options;
     options.tools = registry.get();
     options.max_tool_rounds = 3;
+    bool budget_flag = false; // 2026-12-23: out-flag for the stripped-closing-calls case
+    options.budget_exhausted_out = &budget_flag;
     const std::string text =
         run_turn(chat, looper, "go", [](std::string_view) {}, [] { return false; }, options);
     check(text == "gave up gracefully", "loop terminates at budget via no-tools summary");
+    check(!budget_flag, "graceful closing answer does not set budget_exhausted");
     check(looper.last_tools.empty(), "final round advertises no tools");
     // Regression (2026-11-19): the max-rounds note must never travel as a
     // System message that is not messages[0]. Strict gateways (vLLM behind
@@ -1526,6 +1529,51 @@ void test_max_tool_rounds() {
     for (std::size_t i = 1; i < with_prompt.messages().size(); ++i)
         check(with_prompt.messages()[i].role != Role::System,
               "stored history keeps System only at index 0");
+
+    // 2026-12-23 fix (live qwen3.8-flash shape): the closing no-tools round
+    // STILL answers with tool_calls (text empty). They can never execute, so
+    // run_turn must (a) flag budget_exhausted for the UI, and (b) keep the
+    // orphan calls out of the stored history (strict gateways 400 on an
+    // assistant tool_calls without matching Tool results on replay).
+    Chat hard_budget;
+    struct HardLooper final : Provider {
+        int n = 0;
+        std::string complete(const Chat&, const std::function<void(std::string_view)>&,
+                             const ShouldAbort&) override {
+            return "";
+        }
+        CompletionResult complete_chat(const Chat&, const std::string& tools,
+                                       const std::function<void(std::string_view)>&,
+                                       const ShouldAbort&) override {
+            ++n;
+            // every round asks for a tool; the final one ignores the folded
+            // note exactly like the live gateway did (and gets no tools json)
+            return CompletionResult{tools.empty() ? std::string() : std::string("thinking"),
+                                    {ToolCall{"c" + std::to_string(n), "echo", "{}"}}, {}, {}};
+        }
+    } hard;
+    TurnOptions hard_options;
+    hard_options.tools = registry.get();
+    hard_options.max_tool_rounds = 3;
+    bool hard_flag = false;
+    hard_options.budget_exhausted_out = &hard_flag;
+    const std::string hard_text = run_turn(hard_budget, hard, "go", [](std::string_view) {},
+                                           [] { return false; }, hard_options);
+    check(hard_text.empty(), "stubborn closer yields an empty reply (the flag carries the story)");
+    check(hard_flag, "budget_exhausted set when the closing round still wanted tools");
+    bool orphan = false;
+    for (const auto& m : hard_budget.messages())
+        orphan = orphan || m.role == Role::Assistant && !m.tool_calls.empty() && m.content.empty();
+    check(!orphan, "stripped closing calls never enter the stored history");
+    // the final stored assistant message must exist with no tool_calls
+    bool last_ok = false;
+    for (auto it = hard_budget.messages().rbegin(); it != hard_budget.messages().rend(); ++it) {
+        if (it->role == Role::Assistant) {
+            last_ok = it->tool_calls.empty();
+            break;
+        }
+    }
+    check(last_ok, "stored tail assistant carries no pending tool_calls");
 }
 
 void test_mcp_cli_specs() {

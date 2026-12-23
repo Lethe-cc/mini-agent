@@ -107,7 +107,23 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n")
             return
-        if last_user.startswith("EDITFLOW") and tool_rounds == 0:
+        if last_user.startswith("BUDGETFLOW"):
+            # 2026-12-23 regression (live qwen3.8-flash shape): the model
+            # keeps requesting a tool in EVERY round, including the closing
+            # one where the client advertises NO tools -- with empty content.
+            # The loop must strip the unrunnable call, end the turn, and the
+            # TUI must say the round budget ran out (was: bare blank "AI:").
+            frag = [
+                {"choices": [{"delta": {"role": "assistant"}}]},
+                {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": f"bf{tool_rounds}",
+                    "type": "function", "function": {"name": "list_files",
+                    "arguments": "{}"}}]}}]},
+                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            ]
+            for chunk in frag:
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                self.wfile.flush()
+        elif last_user.startswith("EDITFLOW") and tool_rounds == 0:
             # v3 approval flow: request a workspace write; the client must
             # show the diff preview block and wait for y/n before running.
             frags = [
@@ -900,6 +916,45 @@ def main():
            "v3 tool_approve event recorded (metadata)")
     subprocess.run(["rm", "-rf", ws_dir], check=False)
     subprocess.run(["rm", "-rf", approval_dir], check=False)
+
+    # 2026-12-23 regression (maintainer report): a stubborn tool-closing model
+    # (qwen shape: every round requests a tool INCLUDING the final no-tools
+    # round, empty text) must NOT end on a blank "AI:" -- the turn reports the
+    # round budget instead. Own process, approvals off via env (8 rounds).
+    budget_dir = "/tmp/mini_agent_pty_smoke_budget"
+    subprocess.run(["rm", "-rf", budget_dir], check=False)
+    os.makedirs(budget_dir)
+    bud_env = dict(env, MINI_AGENT_SESSION_DIR=budget_dir + "/sess",
+                   MINI_AGENT_LOG=budget_dir + "/agent.log",
+                   MINI_AGENT_CONFIG=budget_dir + "/config.json",
+                   MINI_AGENT_TOOL_APPROVAL="off")
+    bpid, bfd = pty.fork()
+    if bpid == 0:
+        os.execve(binary, [binary, "run", "--new", "--cwd", budget_dir], bud_env)
+    set_pty_size(bfd, 24, 80)
+    read_all(bfd, 0.8)
+    os.write(bfd, b"BUDGETFLOW go\r")
+    bout = strip_csi(read_all(bfd, 12.0))
+    expect("tool round limit reached (8 rounds)" in bout,
+           "budget stop names the round limit and the way forward")
+    expect("send another message" in bout and "max_tool_rounds" in bout,
+           "budget hint is actionable (continue / raise the knob)")
+    expect(not any(ln.strip() == "AI:" for ln in bout.splitlines()),
+           "empty budget-stopped reply commits no blank AI row")
+    os.write(bfd, b"\x03\x03")
+    read_all(bfd, 1.5)
+    _, bstatus = os.waitpid(bpid, 0)
+    expect(os.WEXITSTATUS(bstatus) == 0, "budget scenario exits cleanly")
+    blog = open(budget_dir + "/agent.log").read() if os.path.exists(budget_dir + "/agent.log") else ""
+    expect("budget=exhausted" in blog, "log records the budget-stopped turn")
+    # Orphan protection: the stored tail assistant must carry no tool_calls
+    # without content (they can never execute; strict gateways 400 on replay).
+    bfiles = glob.glob(budget_dir + "/sess/*.json")
+    bdoc = json.load(open(bfiles[0])) if bfiles else {"messages": []}
+    btail = [m for m in bdoc["messages"] if m["role"] == "assistant"]
+    expect(bool(btail) and not (btail[-1].get("tool_calls") and not btail[-1].get("content")),
+           "stored tail has no orphan tool_calls (stripped at staging)")
+    subprocess.run(["rm", "-rf", budget_dir], check=False)
 
     # line-mode (non-TTY) /exit: same save/unlock path, no turn after it
     line_dir = "/tmp/mini_agent_pty_smoke_line"

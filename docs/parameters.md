@@ -218,7 +218,7 @@ mini-agent --help | --version
 | `workspace` | string | 空（=进程 cwd） | ⚠ 类型错→空 | v3 工具根目录 |
 | `tool_approval` | string | `"ask"` | ❌ 非 `ask/allowlist/off` 拒绝 | TUI 审批档位 |
 | `tool_allowlist` | string[] | `[]` | ❌ 非字符串数组拒绝 | `allowlist` 档的放行名单（工具名，含 `server__tool`） |
-| `max_tool_rounds` | int>0 | 8 | ⚠ 回落 8 | 单回合工具循环上限；到顶后以无工具请求收尾 |
+| `max_tool_rounds` | int>0 | 8 | ⚠ 回落 8 | 单回合工具循环上限；到顶后以无工具请求收尾。收尾轮若模型仍回工具调用（qwen 实测会），调用被剥离不落历史，TUI/CLI 显式提示"轮次上限已达，再发一条消息继续"（2026-12-23 修复静默空 `AI:`） |
 | `tool_timeout_seconds` | int>0 | 30 | ⚠ 回落 30 | 单次工具执行超时（`run_bash` 可被参数覆盖） |
 | `log_file` | string | 空（=默认 /tmp 路径） | ⚠ 类型错→空 | 元数据日志路径；`"off"` 关闭 |
 | `log_level` | — | — | 忽略 | **会话级字段**：文件里写了也不生效、下次保存丢弃（同旧字段 `debug_log`/`debug_log_aux`） |

@@ -45,6 +45,12 @@ struct TurnOptions {
     // deltas). Written on success only; `seen` ORs across rounds, the
     // echoed effort keeps the last non-empty value.
     ActualReasoning* reasoning_out = nullptr;
+    // 2026-12-23 (max-rounds fix): optional out-flag, set true when the turn
+    // ended because the tool-round budget ran out AND the model still wanted
+    // tools in the closing round (its closing tool_calls are stripped: they
+    // can never execute, and storing them would leave orphan calls that
+    // strict gateways reject on replay). Success-only, same commit boundary.
+    bool* budget_exhausted_out = nullptr;
 };
 
 // Runs one user turn, possibly several provider round-trips when the model

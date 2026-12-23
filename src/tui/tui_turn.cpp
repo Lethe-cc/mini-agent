@@ -132,6 +132,7 @@ void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std
     turn_options.usage_out = &turn_usage;
     ActualReasoning turn_reasoning; // v4.2
     turn_options.reasoning_out = &turn_reasoning;
+    turn_options.budget_exhausted_out = &r.budget_exhausted; // 2026-12-23 fix
     try {
         // v4.17 (copy-on-write thread boundary): run_turn takes
         // the stored chat by reference and commits the whole turn

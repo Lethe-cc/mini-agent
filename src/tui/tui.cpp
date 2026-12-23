@@ -1201,16 +1201,34 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                 logger->event("turn", {{"status", "ok"},
                                        {"elapsed_ms", std::to_string(elapsed_ms)},
                                        {"chars_in", std::to_string(last_prompt_chars)},
-                                       {"chars_out", std::to_string(result.reply.size())}});
+                                       {"chars_out", std::to_string(result.reply.size())},
+                                       {"budget", result.budget_exhausted ? "exhausted" : "ok"}});
                 screen.clear_live();
                 screen.commit("You: " + last_user);
-                if (::isatty(STDOUT_FILENO)) {
-                    for (auto& para : split_ansi_paragraphs(
-                             md::render(result.reply, cols_now() > 1 ? cols_now() - 1 : 1))) {
-                        screen.commit(para);
+                // 2026-12-23 fix: a budget-stopped turn often has an EMPTY
+                // reply (the stubborn closer streamed no text) -- committing
+                // `AI: ` alone is the exact blank line the maintainer
+                // reported. Skip the row; the hint below carries the story.
+                if (!result.reply.empty() || !result.budget_exhausted) {
+                    if (::isatty(STDOUT_FILENO)) {
+                        for (auto& para : split_ansi_paragraphs(
+                                 md::render(result.reply, cols_now() > 1 ? cols_now() - 1 : 1))) {
+                            screen.commit(para);
+                        }
+                    } else {
+                        screen.commit("AI: " + result.reply);
                     }
-                } else {
-                    screen.commit("AI: " + result.reply);
+                }
+                // 2026-12-23 fix (maintainer report: a long working turn ended
+                // on a bare "AI:"): the model kept requesting tools after the
+                // round budget ran out and its closing calls were stripped.
+                // Never leave that silent -- name the cause and the way back.
+                if (result.budget_exhausted) {
+                    screen.commit(tint(colors_enabled(), "2",
+                                       "[hint] tool round limit reached (" +
+                                           std::to_string(config.max_tool_rounds) +
+                                           " rounds) · send another message to keep going · " +
+                                           "raise max_tool_rounds in config.json"));
                 }
                 std::string err;
                 if (temp_mode) {
