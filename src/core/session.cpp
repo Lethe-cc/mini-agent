@@ -182,6 +182,22 @@ bool SessionStore::save(Session session, std::string* error) {
             return false;
         }
         const std::string payload = session_to_json(session.meta, session.chat);
+        // 026 fix: the loader refuses files over kMaxFileBytes, so writing a
+        // bigger payload would silently make the session unloadable on the
+        // next resume (the image byte ladder only bounds the image part; a
+        // long transcript still tips it over). Refuse the save instead: the
+        // previous on-disk state stays intact and the message names the way
+        // out. Same cap, same session file, no data loss.
+        if (payload.size() > kMaxFileBytes) {
+            ::close(fd);
+            ::unlink(tmp_path.c_str());
+            if (error)
+                *error = "session would exceed the " +
+                         std::to_string(kMaxFileBytes / (1024ull * 1024ull)) + " MiB load limit (" +
+                         std::to_string(payload.size()) +
+                         " bytes): /compact the history or rm old images";
+            return false;
+        }
         const ssize_t written = ::write(fd, payload.data(), payload.size());
         const bool ok = written == static_cast<ssize_t>(payload.size());
         if (ok && ::fsync(fd) != 0) {
@@ -346,6 +362,16 @@ bool SessionStore::save_backup(const Session& session, std::string* error) {
             return false;
         }
         const std::string payload = session_to_json(session.meta, session.chat);
+        // 026 fix: same load-cap guard as save() -- an over-limit backup
+        // could never be restored either.
+        if (payload.size() > kMaxFileBytes) {
+            ::close(fd);
+            ::unlink(tmp_path.c_str());
+            if (error)
+                *error = "session backup would exceed the load limit (" +
+                         std::to_string(payload.size()) + " bytes)";
+            return false;
+        }
         const ssize_t written = ::write(fd, payload.data(), payload.size());
         const bool ok = written == static_cast<ssize_t>(payload.size());
         if (ok && ::fsync(fd) != 0) {

@@ -192,6 +192,7 @@ std::optional<ImageAttachment> load_image_attachment(const std::filesystem::path
     if (!stream)
         return fail(resolved.string() + ": cannot open");
     std::string buffer;
+    // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result)
     buffer.reserve(64u * 1024u);
     char chunk[65536];
     for (;;) {
@@ -213,9 +214,13 @@ std::optional<ImageAttachment> load_image_attachment(const std::filesystem::path
     return attachment;
 }
 
+// max_images counts attachments, max_bytes caps one raw image: distinct
+// units behind one adjacent std::size_t pair, order fixed at every call site.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters)
 std::optional<std::vector<ImageAttachment>>
 load_image_attachments(const std::filesystem::path& root, const std::vector<std::string>& paths,
                        std::size_t max_images, std::size_t max_bytes, std::string* error) {
+    // NOLINTEND(bugprone-easily-swappable-parameters)
     auto fail = [&](const std::string& why) -> std::optional<std::vector<ImageAttachment>> {
         if (error)
             *error = why;
@@ -257,6 +262,34 @@ load_image_attachments(const std::filesystem::path& root, const std::vector<std:
     return loaded;
 }
 
+bool image_stage_fits(const std::vector<ImageAttachment>& already_staged,
+                      const ImageAttachment& candidate, std::string* error) {
+    // Same two turn gates as load_image_attachments, evaluated over the
+    // staging the user already accumulated plus this candidate. A file
+    // already staged is never blamed for a later stage: only the NEW
+    // addition can tip the total over, and the refusal says so with the
+    // way out (/image clear or a smaller file).
+    if (already_staged.size() + 1 > kMaxImagesPerTurn) {
+        if (error)
+            *error = "at most " + std::to_string(kMaxImagesPerTurn) +
+                     " images per message are already staged · /image clear to restart";
+        return false;
+    }
+    std::size_t total = candidate.raw_bytes;
+    for (const auto& staged : already_staged)
+        total += staged.raw_bytes;
+    if (total > kMaxImageTurnBytes) {
+        if (error)
+            // Short on purpose (007 §5.6 rule): TUI rows truncate at the
+            // terminal width, so the limit and the way out must land inside
+            // one 80-col row.
+            *error = "staged images would total " + format_byte_size(total) + " > " +
+                     format_byte_size(kMaxImageTurnBytes) + " · /image clear or a smaller file";
+        return false;
+    }
+    return true;
+}
+
 std::string image_data_url(const ImagePart& part) {
     return "data:" + part.media_type + ";base64," + part.data_b64;
 }
@@ -274,13 +307,20 @@ std::string format_byte_size(std::size_t bytes) {
     };
     if (bytes < 1024)
         return std::to_string(bytes) + " B";
+    // NOLINTBEGIN(bugprone-implicit-widening-of-multiplication-result)
+    // Unsigned literal sizes below are exact power-of-two units; the
+    // implicit widening to size_t is the intent, not a truncation risk.
     if (bytes < 1024u * 1024u)
         return one_decimal(bytes, 1024) + " KiB";
     if (bytes < 1024u * 1024u * 1024u)
         return one_decimal(bytes, 1024u * 1024u) + " MiB";
     return one_decimal(bytes, 1024u * 1024u * 1024u) + " GiB";
+    // NOLINTEND(bugprone-implicit-widening-of-multiplication-result)
 }
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters) display_path/media_type
+// and keep_turns/byte_budget are positionally distinct by contract; the
+// shared-type adjacency check flags them as a class, not as real hazards.
 std::string image_summary_line(std::string_view display_path, std::string_view media_type,
                                std::size_t raw_bytes) {
     std::string format(media_type);
@@ -305,6 +345,7 @@ std::string image_summary_line(const ImagePart& part) {
         raw -= padding + padding2;
     return image_summary_line(std::string_view(), part.media_type, raw);
 }
+// NOLINTEND(bugprone-easily-swappable-parameters)
 
 void attach_images(Message* message, std::vector<ImageAttachment> attachments) {
     if (message == nullptr || attachments.empty())
@@ -322,6 +363,9 @@ void attach_images(Message* message, std::vector<ImageAttachment> attachments) {
     }
 }
 
+// keep_turns selects a turn window, byte_budget a size cap: distinct units,
+// position fixed by the two documented gates.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 ImagePruneResult prune_images(const std::vector<Message>& messages, std::size_t keep_turns,
                               std::size_t byte_budget) {
     ImagePruneResult result;

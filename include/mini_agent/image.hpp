@@ -93,6 +93,18 @@ load_image_attachments(const std::filesystem::path& root, const std::vector<std:
                        std::size_t max_images = kMaxImagesPerTurn,
                        std::size_t max_bytes = kMaxImageBytes, std::string* error = nullptr);
 
+// The TUI stages ONE image per /image call, so load_image_attachments alone
+// cannot see the per-turn total: four separate 3.9 MiB stages would each
+// pass and the send would then exceed kMaxImageTurnBytes -- the exact state
+// the store gate promises never to silently disclose. This helper closes
+// that hole: it re-applies the SAME turn gates (count + total raw bytes) to
+// `already_staged + candidate` before a stage is accepted. Pure (no I/O) so
+// unit tests and the dispatcher share one rule set. Returns nullopt and
+// sets *error to an actionable refusal ("N images / X of Y per turn ... use
+// /image clear") when the candidate would not fit.
+bool image_stage_fits(const std::vector<ImageAttachment>& already_staged,
+                      const ImageAttachment& candidate, std::string* error = nullptr);
+
 // OpenAI wire form: "data:<media_type>;base64,<payload>".
 std::string image_data_url(const ImagePart& part);
 

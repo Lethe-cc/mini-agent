@@ -878,8 +878,8 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
                         S.screen.commit(mini_agent::image_summary_line(
                             image.display_path, image.media_type, image.raw_bytes));
                     }
-                    S.screen.commit(std::to_string(S.pending_images.size()) + " staged · sent with"
-                                                                              " your next Enter");
+                    S.screen.commit(std::to_string(S.pending_images.size()) +
+                                    " staged · sent with your next Enter");
                 }
                 return true;
             }
@@ -917,7 +917,20 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
                                                                          : image_error));
                 return true;
             }
+            // 026 fix: stage ONE at a time, the per-turn total still has to
+            // hold across the accumulated staging -- otherwise /image
+            // promises four 3.9 MiB attachments and the store gate silently
+            // discards three of them right after the send (the invariant
+            // image.hpp documents). image_stage_fits shares the exact
+            // kMaxImagesPerTurn / kMaxImageTurnBytes rule set.
             for (auto& attachment : *loaded) {
+                std::string fit_error;
+                if (!mini_agent::image_stage_fits(S.pending_images, attachment, &fit_error)) {
+                    S.screen.commit("[error] image: " + sanitize_display(fit_error.empty()
+                                                                             ? std::string("unfit")
+                                                                             : fit_error));
+                    continue;
+                }
                 S.screen.commit(
                     "[ok] " +
                     sanitize_display(mini_agent::image_summary_line(

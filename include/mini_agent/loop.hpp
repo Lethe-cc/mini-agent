@@ -65,13 +65,11 @@ struct TurnOptions {
     // second request-side rule set. 0 = keep none (payloads never persist
     // past the turn that sent them).
     std::size_t image_keep_turns = 3;
-    // 026: total base64 payload budget for the stored history (oldest
-    // images dropped first, each replaced by a marker line). Sits under
-    // SessionStore::kMaxFileBytes so an image session never becomes
-    // unloadable; 0 = use kMaxImageSessionBytes.
-    std::size_t image_session_bytes = 0;
     // 026: optional out-count of image payloads pruned at commit (metadata
-    // for the UI note; untouched when the turn failed).
+    // for the UI note; untouched when the turn failed). The stored-history
+    // byte budget itself is kMaxImageSessionBytes (image.hpp): sizing it is
+    // a storage-protocol decision tied to SessionStore::kMaxFileBytes, not a
+    // per-turn option, so it is deliberately not configurable here.
     std::size_t* images_pruned_out = nullptr;
 };
 

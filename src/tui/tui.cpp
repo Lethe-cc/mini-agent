@@ -1376,6 +1376,15 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                               {{"status", "aborted"}, {"elapsed_ms", std::to_string(elapsed_ms)}});
                 screen.clear_live();
                 screen.commit("[interrupted] You: " + last_user);
+                // 026 fix: an interrupted turn never committed, so its staged
+                // attachments return to /image staging (the message body was
+                // not stored either; resending repeats the same request).
+                if (!result.images_returned.empty()) {
+                    pending_images = std::move(result.images_returned);
+                    screen.commit(tint(colors_enabled(), "2",
+                                       "[hint] " + std::to_string(pending_images.size()) +
+                                           " staged image(s) kept for your next message"));
+                }
             } else {
                 logger->event("turn", {{"status", "error"},
                                        {"elapsed_ms", std::to_string(elapsed_ms)},
@@ -1383,6 +1392,15 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                 screen.clear_live();
                 screen.commit("You: " + last_user);
                 screen.commit("[error] " + result.error);
+                // 026 fix: same rule as the abort branch -- the failed turn
+                // stored nothing, so the images the user staged are not lost;
+                // without this the ↑-recalled retry silently sent text only.
+                if (!result.images_returned.empty()) {
+                    pending_images = std::move(result.images_returned);
+                    screen.commit(tint(colors_enabled(), "2",
+                                       "[hint] " + std::to_string(pending_images.size()) +
+                                           " staged image(s) kept for your next message"));
+                }
                 // v4: a 400 right after we started sending reasoning_effort
                 // is most likely the gateway rejecting the field -- name the
                 // probable cause and the fix instead of leaving the raw error.

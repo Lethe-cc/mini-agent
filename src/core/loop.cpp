@@ -245,8 +245,7 @@ std::string run_turn(Chat& chat, Provider& provider, std::string_view user_input
             }
         }
         if (any_images) {
-            auto pruned = prune_images(chat.messages(), options.image_keep_turns,
-                                       options.image_session_bytes);
+            auto pruned = prune_images(chat.messages(), options.image_keep_turns);
             if (pruned.dropped)
                 chat.replace(std::move(pruned.messages));
             if (options.images_pruned_out)

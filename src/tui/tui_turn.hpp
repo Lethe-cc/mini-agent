@@ -35,6 +35,11 @@ struct TurnResult {
     // 026: image payloads the loop pruned from the stored history at commit
     // (metadata for the transcript note; success-only, same boundary).
     std::size_t images_pruned = 0;
+    // 026 fix: attachments this turn never got to commit (provider error or
+    // user abort -- run_turn mutates the stored chat only on success). The
+    // UI puts them back into /image staging so an immediate resend repeats
+    // the SAME request instead of silently dropping the images.
+    std::vector<ImageAttachment> images_returned;
 };
 
 struct TurnState {

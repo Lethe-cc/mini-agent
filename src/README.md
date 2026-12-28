@@ -34,6 +34,7 @@ src/
 │   ├── session.cpp         存储 IO / 原子写 / 文件锁
 │   ├── session_serde.cpp   纯 JSON / Markdown 序列化
 │   ├── config.cpp          env + 配置文件合并 / 迁移 / 校验
+│   ├── image.cpp           026 图片附件纯函数（base64/嗅探/加载门禁/prune_images）
 │   ├── context.cpp         017 上下文计量纯函数
 │   ├── log.cpp             spdlog 脱敏日志
 │   └── project.cpp         模板骨架遗留（starter_test）

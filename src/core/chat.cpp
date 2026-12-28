@@ -201,6 +201,18 @@ std::optional<Chat> chat_from_json(std::string_view text, std::string* error) {
                     *error = "message #" + std::to_string(index) + " images is not an array";
                 return std::nullopt;
             }
+            // 026 fix: only User messages may carry images. The build path
+            // guarantees it (attach_images rides the turn's User message) and
+            // the wire mapping would turn a tool/assistant images field into
+            // an array content the OpenAI contract forbids for those roles;
+            // a hand-edited file must fail here instead of reaching that
+            // shape (026 §6 "user-attached only" as an enforced invariant).
+            if (!images_it->empty() && *role != Role::User) {
+                if (error)
+                    *error = "message #" + std::to_string(index) +
+                             " carries images but is not a user message";
+                return std::nullopt;
+            }
             std::size_t image_index = 0;
             for (const auto& image_node : *images_it) {
                 ++image_index;

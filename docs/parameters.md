@@ -79,6 +79,7 @@ mini-agent --help | --version
 | `--tools` | `off / ask / allowlist / auto` | `off` | 工具档位，语义见 [§2.3](#23---tools-四档语义) |
 | `--cwd` | 目录路径 | 无（取 config/env workspace，否则进程 cwd） | 文件/git 工具的 workspace；必须是已存在目录 |
 | `--mcp` | `NAME=SPEC` | 无 | 会话级注入 MCP server，可重复（[§2.7](#27---mcp-namespec-注入)） |
+| `--image` | 文件路径 | 无 | **026 图片附件**：可重复；png/jpeg/gif/webp（按内容魔数嗅探，不看文件名），单张 ≤4 MiB、每回合 ≤4 张且总量 ≤4 MiB；路径限制在 workspace 内（`--cwd` 生效后解析）；任一失败整批拒绝并列全部问题。请求体走 OpenAI `image_url`（base64 data URL）。摘要行走 stderr，stdout 管道契约不变。可只发图不发文字 |
 | `--debug` / `--debug=all` | — | — | `--log-level debug/trace` 的别名（[§3.2](#32-日志与抓包)） |
 | `--log-level` | `info / debug / trace` | `info`（可被 env 改） | 流量抓包阶梯 |
 | `--provider` | 档案名 | 无（config `active_provider`） | v6：选择命名档案（[§4.4](#44-多-provider-档案providers--active_provider)）；未知名字退出 2 并列可用档案；仅本次进程，不写文件 |
@@ -184,6 +185,7 @@ mini-agent --help | --version
 | `MINI_AGENT_SESSION_DIR` | 目录路径 | `$XDG_DATA_HOME/mini-agent/sessions`（回落 `~/.local/share/…`） | 会话存储根目录 |
 | `MINI_AGENT_TIMEOUT_SECONDS` | 正整数 | 120 | 单次 LLM 请求总超时秒数（连接超时固定 5s）；非法值忽略 |
 | `MINI_AGENT_RETRIES` | `0–5` | 2 | 流前重试次数（[设计 014](design/014-provider-retry.md)）：仅对尚未交付任何 SSE 内容的瞬时失败（网络错误/HTTP 408/429/500/502/503/504）生效，指数退避 1s/2s/…，尊重 `Retry-After`（>30s 放弃）；`0` 关闭；越界/非法值忽略 |
+| `MINI_AGENT_IMAGE_KEEP_TURNS` | 非负整数 | 3 | **026 图片保留回合数**（[设计 026](design/026-image-input.md) §5）：提交后最近 N 个 User 回合保留图片 payload，更早的在提交边界裁剪并留 `(dropped from context)` 标记；`0`=图片不超出发送它的回合；非数字/超 6 位忽略，>1024 钳到 1024（字节预算仍兜底） |
 
 `.env.example`（仓库根）是同一份清单的可复制模板；mini-agent **不会自动读取 `.env` 文件**，需自行 `source` 或导出。
 
@@ -220,6 +222,7 @@ mini-agent --help | --version
 | `tool_allowlist` | string[] | `[]` | ❌ 非字符串数组拒绝 | `allowlist` 档的放行名单（工具名，含 `server__tool`） |
 | `max_tool_rounds` | int>0 | 8 | ⚠ 回落 8 | 单回合工具循环上限；到顶后以无工具请求收尾。收尾轮若模型仍回工具调用（qwen 实测会），调用被剥离不落历史，TUI/CLI 显式提示"轮次上限已达，再发一条消息继续"（2026-12-23 修复静默空 `AI:`） |
 | `tool_timeout_seconds` | int>0 | 30 | ⚠ 回落 30 | 单次工具执行超时（`run_bash` 可被参数覆盖） |
+| `image_keep_turns` | int≥0 | 3 | ⚠ 负数/垃圾回落 3 | **026 图片保留回合数**（[设计 026](design/026-image-input.md) §5）：默认值 3 不落盘，0 合法并持久为 0（图片不超出发送回合）；env `MINI_AGENT_IMAGE_KEEP_TURNS` 优先（[§3.1](#31-全表)） |
 | `log_file` | string | 空（=默认 /tmp 路径） | ⚠ 类型错→空 | 元数据日志路径；`"off"` 关闭 |
 | `log_level` | — | — | 忽略 | **会话级字段**：文件里写了也不生效、下次保存丢弃（同旧字段 `debug_log`/`debug_log_aux`） |
 | `mcp_servers` | object | `{}` | ❌ 条目非法拒绝；⚠ 整体非 object 跳过 | server 名 → 条目，见 [§4.3](#43-mcp_servers-条目) |
@@ -321,6 +324,7 @@ Tab 补全：`/login ` 补档案名，`/model ` 补聚合菜单里的（限定�
 | `/session` | `<id\|前缀> \| new` | 会话切换 | 需回合空闲；唯一前缀可用（歧义列候选）；保存并解锁旧会话→加载并锁定新会话（失败回滚）；temp 会话经 `new` 保持 temp，恢复旧会话则结束 temp |
 | `/compact` | — | 会话历史 | 手动上下文压缩（[设计 015](design/015-context-compact.md) + [017](design/017-context-management.md)）：需回合空闲、≥2 条非系统消息、且摘要区非空（历史整体落在保留尾部预算内时 no-op）；先写原始转录备份 `<id>.pre-compact.json`（0600、仅留最新、备份失败即中止）；切点保留尾部（近期 user 消息 ≤20k 估算 + 最后一轮完整问答，回合边界切、不孤儿 tool_result）；摘要区先机械剪枝旧 tool output（保护窗 4 条逐字不动；重复结果留最新全文）；结构化迭代摘要（旧摘要作 previous-summary 合并；模板校验不过 NUDGE 重试一次）；成功后历史 = 系统提示 + 标记摘要 + 保留尾部；失败/中断历史不动；有损操作，日志仅元数据（before/after/pruned/retained/nudged） |
 | `/cwd` | `[path]` | 会话戳 | 查询/重绑 workspace（须为已存在目录）；重绑会话戳、系统提示、工具注册表与侧栏 |
+| `/image` | `<path> \| clear` | 暂存（内存） | **026 图片附件**：把 workspace 内一张图暂存给**下一条**消息（png/jpeg/gif/webp 按内容嗅探；单张 ≤4 MiB，每条消息 ≤4 张且总量 ≤4 MiB，超限当场拒绝并说明原因）。无参数列出已暂存；`clear`/`off` 清空。回合失败/中断时暂存自动退回并提示（重发即原样带上）。会话切换即清空。payload 只进内存与 session 文件（`schema_version` 3），屏上只见摘要行（[设计 026](design/026-image-input.md)） |
 | `/preview` | `<path>` | — | workspace 内文件预览（`.md` 渲染；不进模型上下文，v5）。**018 起开预览 pane**：正文只在 live 区（可滚、Esc 关），转录仅 open/closed 两行标记；streaming/compact/审批等待时门控拒绝 |
 | `/shell` | `[cmd]` | — | **025 shell escape**：把终端临时交给子 shell，用于跑本地命令或打开 `$EDITOR`（vim/emacs/less 可用），不必退出会话或另开终端。无参数 = 交互 shell（`$SHELL -i`，输入 `exit` 返回）；带参数 = `$SHELL -c "<cmd>"` 跑一次即返回（vim `:!cmd` 语义）。需回合空闲（streaming/compact/审批/掩码输入时拒绝）。返回后在子进程光标处原地重建 live 块（ESC[6n 定位，**不清屏**，命令输出留在屏上；终端不回应时才清屏兜底），并回报退出码。子 shell 输出**不进 session、不进模型上下文、不写日志正文**；`Ctrl-Z` 是等价的快捷键。非模型工具（不经 `--tools`/审批，见 [设计 025](design/025-shell-escape.md) §6） |
 | `/exit` | — | — | 保存并退出（temp 丢弃） |

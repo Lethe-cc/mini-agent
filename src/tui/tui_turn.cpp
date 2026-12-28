@@ -166,6 +166,13 @@ void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std
     }
     if (S.abort_requested.load())
         r.aborted = true;
+    // 026 fix: a turn that never committed keeps nothing of its staging --
+    // hand the attachments back to the UI. run_turn copies options.images
+    // into the User message (attach_images takes the list by value), so the
+    // vectors here are intact whether the turn threw before or after the
+    // provider rounds.
+    if (!r.ok && !turn_options.images.empty())
+        r.images_returned = std::move(turn_options.images);
     S.result = std::move(r);
     S.turn_done = true;
 }

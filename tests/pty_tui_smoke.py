@@ -109,6 +109,17 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(resp)
             return
+        # 026 fix: a 500 on IMGFAIL turns -- exercises the failed-turn path
+        # where staged images must return to /image staging (the stored chat
+        # keeps nothing of a turn that never committed).
+        if last_user.startswith("IMGFAIL"):
+            resp = json.dumps({"error": {"message": "mock boom"}}).encode()
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -1556,7 +1567,8 @@ def main():
     img_env = dict(env,
                    MINI_AGENT_CONFIG=img_root + "/cfg/config.json",
                    MINI_AGENT_SESSION_DIR=img_root + "/sess",
-                   MINI_AGENT_LOG=img_root + "/agent.log")
+                   MINI_AGENT_LOG=img_root + "/agent.log",
+                   MINI_AGENT_RETRIES="0")
     ipid, ifd = pty.fork()
     if ipid == 0:
         # Absolute path: the child chdirs below, which would break a relative
@@ -1601,6 +1613,44 @@ def main():
     cleared = strip_csi(read_after(ifd, b"/image clear\r", 1.0))
     expect("no image staged" in cleared,
            "026 staging is consumed by the send (nothing persists silently)")
+
+    # 026 fix A: the per-turn byte budget must gate TUI staging too. Before
+    # the fix each /image saw only its own single file, so four 3.9 MiB
+    # stages all said "[ok] staged" and the commit gate then silently
+    # discarded three -- the invariant image.hpp documents ("the store gate
+    # never silently discloses what the CLI/TUI just promised to send").
+    for name in ("big1.png", "big2.png"):
+        with open(img_ws + "/" + name, "wb") as handle:
+            handle.write(b"\x89PNG\r\n\x1a\n" + b"z" * (3_900_000 - 8))
+    stage_a = strip_csi(read_after(ifd, b"/image big1.png\r", 2.0))
+    expect("[ok] [image] big1.png" in stage_a and "3.7 MiB" in stage_a,
+           "026 fix: a large image stages while the turn budget has room")
+    stage_b = strip_csi(read_after(ifd, b"/image big2.png\r", 2.0))
+    expect("[error] image:" in stage_b and "/image clear" in stage_b,
+           "026 fix: staging refuses the image that would tip the per-turn total")
+    after_refusal = strip_csi(read_after(ifd, b"/image\r", 1.0))
+    expect("1 staged" in after_refusal and "big1.png" in after_refusal
+           and "big2.png" not in after_refusal,
+           "026 fix: the refused image never entered staging (first stays)")
+    expect("3.7 MiB" in after_refusal, "026 fix: listing shows the staged size")
+    drop = strip_csi(read_after(ifd, b"/image clear\r", 1.0))
+    expect("cleared" in drop, "026 fix: /image clear empties the staging")
+
+    # 026 fix B: a turn that fails must hand its staged attachments back.
+    # Before the fix start_turn consumed them unconditionally: the error was
+    # reported, the ↑-recalled retry sent text only, and the user lost the
+    # image with no message about it.
+    stage_c = strip_csi(read_after(ifd, b"/image shot.png\r", 1.0))
+    expect("[ok] [image] shot.png" in stage_c, "026 fix: image staged for the failure probe")
+    failed = strip_csi(read_after(ifd, b"IMGFAIL retry me\r", 4.0))
+    expect("[error] HTTP status 500" in failed, "026 fix: the turn failed as scripted")
+    expect("image(s) kept for your next message" in failed,
+           "026 fix: the failed turn returns its staged image with a note")
+    listing = strip_csi(read_after(ifd, b"/image\r", 1.0))
+    expect("1 staged" in listing and "shot.png" in listing,
+           "026 fix: the returned image is really back in staging")
+    drop2 = strip_csi(read_after(ifd, b"/image clear\r", 1.0))
+    expect("cleared" in drop2, "026 fix: cleanup for the next section")
 
     os.write(ifd, b"\x03\x03")
     read_all(ifd, 2.0)

@@ -21,6 +21,7 @@
 | v7 | provider 强制命名 + config schema v2：`providers`+`active_provider` 唯一 LLM 持久化面、运行时 `current` 单向派生（env 恒赢）、自动 `default` 档案、v1 一次性迁移 | [013](docs/design/013-named-providers.md) + [ADR 009](docs/decisions/009-named-providers-schema-v2.md) |
 | 韧性 | 流前重试（网络错误/429/5xx，指数退避 + Retry-After，`MINI_AGENT_RETRIES`）；上下文溢出提示 + 手动 `/compact` 历史压缩 | [014](docs/design/014-provider-retry.md)、[015](docs/design/015-context-compact.md) |
 | 终端 | 预览 pane（可关可滚、鼠标滚轮）；**shell escape**：`Ctrl-Z` / `/shell [cmd]` 把终端交给子 shell，跑命令或开 vim/emacs 后原样回到对话（不用退出或另开终端） | [018](docs/design/018-preview-pane.md)、[025](docs/design/025-shell-escape.md) |
+| 多模态 | **图片输入**：`ask --image PATH`（可重复）与 TUI `/image <path>` 把 workspace 内 png/jpeg/gif/webp 附图发给模型（OpenAI `image_url` data URL；≤4 MiB/张、≤4 张/4 MiB 每回合）；提交边界按回合窗口 + 字节预算裁剪旧 payload，session 升 `schema_version` 3，payload 永不落屏 | [026](docs/design/026-image-input.md) |
 
 其中 v2–v5 均已实现但**待人工评审**；ADR 005（MCP 传输抽象）与 ADR 006（工具审批策略）状态仍为**提议**，实现先于批复落地，取舍见 [决策索引](docs/decisions/README.md)。
 

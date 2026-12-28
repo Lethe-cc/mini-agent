@@ -3640,6 +3640,40 @@ void test_image_input() {
     check(load_image_attachments(root, {}, 4, kMaxImageBytes, &error).has_value(),
           "batch: empty list is not an error");
 
+    // 026 fix: image_stage_fits -- the per-turn gates a SINGLE-AT-A-TIME TUI
+    // stage must keep applying over the accumulated staging (without it four
+    // 3.9 MiB stages all pass and the commit silently discards three).
+    {
+        std::vector<ImageAttachment> staged;
+        ImageAttachment one;
+        one.media_type = "image/png";
+        one.raw_bytes = 1024;
+        one.data_b64 = base64_encode(png_bytes(64));
+        std::string fit_error;
+        check(image_stage_fits(staged, one, &fit_error), "stage: first image always fits");
+        check(fit_error.empty(), "stage: no error text on success");
+        staged.push_back(one);
+        staged.push_back(one);
+        check(image_stage_fits(staged, one, &fit_error), "stage: small totals accumulate");
+        // Byte budget: fill the window just under the cap, then tip it over.
+        std::vector<ImageAttachment> big_staged;
+        ImageAttachment big;
+        big.media_type = "image/png";
+        big.raw_bytes = kMaxImageTurnBytes - 100;
+        big_staged.push_back(big);
+        ImageAttachment tip;
+        tip.raw_bytes = 200;
+        check(!image_stage_fits(big_staged, tip, &fit_error),
+              "stage: per-turn byte budget rejects the tipping image");
+        check(fit_error.find("/image clear") != std::string::npos,
+              "stage: byte refusal names the way out");
+        // Count budget: kMaxImagesPerTurn already staged rejects any extra.
+        std::vector<ImageAttachment> full(kMaxImagesPerTurn, one);
+        check(!image_stage_fits(full, one, &fit_error), "stage: count gate rejects an extra image");
+        check(fit_error.find("staged") != std::string::npos,
+              "stage: count refusal speaks about the staging, not the file");
+    }
+
     // ---- data URL + summary line (the payload never reaches a display)
     const auto small_part = make_part("abc");
     check(image_data_url(small_part) == "data:image/png;base64,YWJj", "data url: openai form");
@@ -3704,6 +3738,63 @@ void test_image_input() {
         chat_from_json(R"([{"role":"user","content":"x","images":[]}])", &parse_error);
     check(empty_images.has_value() && empty_images->messages()[0].images.empty(),
           "serialize: empty images array tolerated (omit-while-empty)");
+    // 026 fix: the "user-attached only" rule (026 §6) is enforced at load, so
+    // a hand-edited file cannot smuggle an array content onto a tool/assistant
+    // message (strict gateways reject that wire shape).
+    check(
+        !chat_from_json(
+             R"([{"role":"tool","content":"x","tool_call_id":"c1","images":[{"media_type":"image/png","data":"YQ=="}]}])",
+             &parse_error)
+             .has_value(),
+        "serialize: images on a tool message rejected");
+    check(parse_error.find("not a user message") != std::string::npos,
+          "serialize: role refusal names the rule");
+    check(
+        !chat_from_json(
+             R"([{"role":"assistant","content":"x","images":[{"media_type":"image/png","data":"YQ=="}]}])",
+             &parse_error)
+             .has_value(),
+        "serialize: images on an assistant message rejected");
+    {
+        auto tool_empty = chat_from_json(
+            R"([{"role":"tool","content":"x","tool_call_id":"c1","images":[]}])", &parse_error);
+        check(tool_empty.has_value(), "serialize: empty images tolerated on any role");
+    }
+
+    // ---- 026 fix: save refuses a file the loader could never read back.
+    // The image ladder bounds only the image payloads; an over-long text
+    // history on top of them used to be written and then rejected on resume
+    // with a "run session rm" hint (data loss taught to the user).
+    {
+        const auto cap_root = std::filesystem::temp_directory_path() /
+                              ("mini_agent_img_cap_" + generate_session_id());
+        std::filesystem::create_directories(cap_root, ec);
+        SessionStore store(cap_root);
+        std::string cap_error;
+        check(store.ensure_root(&cap_error), (std::string("save cap: root: ") + cap_error).c_str());
+        Session fat;
+        fat.meta.id = generate_session_id();
+        Message fat_user;
+        fat_user.role = Role::User;
+        fat_user.content = std::string(SessionStore::kMaxFileBytes + 16, 't');
+        fat.chat.add(std::move(fat_user));
+        check(!store.save(fat, &cap_error), "save cap: over-limit session refused");
+        check(cap_error.find("MiB") != std::string::npos &&
+                  cap_error.find("/compact") != std::string::npos,
+              "save cap: refusal names the limit and the way out");
+        // The tmp file is cleaned up: nothing half-written stays behind.
+        check(std::filesystem::is_empty(cap_root / "sessions", ec) || ec,
+              "save cap: no temp file left in the session dir");
+        // An in-limit session still saves and reloads unchanged.
+        Session slim;
+        slim.meta.id = generate_session_id();
+        slim.chat.add(Message{Role::User, "fits", std::nullopt, {}});
+        check(store.save(slim, &cap_error), "save cap: normal sessions unaffected");
+        auto reloaded = store.load(slim.meta.id, &cap_error);
+        check(reloaded.has_value() && reloaded->chat.messages().size() == 1,
+              "save cap: in-limit session reloads");
+        std::filesystem::remove_all(cap_root);
+    }
 
     // ---- session schema: images bump to 3, newer versions refuse
     SessionMeta meta;

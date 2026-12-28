@@ -1,0 +1,130 @@
+# mini-agent 技术方案 026：图片输入（vision attachments）
+
+## 文档状态
+
+- 状态：**已实现（含修订）**。初版实现 `c6d5852`（2026-12-28，dev 分支）；本文档与修订 D1–D4 为 2026-12-28 代码审查后补写并同日落地，§8 逐条以实际执行为准；待人工评审。
+- 关联任务：维护者提出"让目前的 agent 支持图片输入"。
+- 核对日期与代码修订：2026-12-28，基于 dev `c6d5852` 及本轮修订。
+- 上游决策：[ADR 007](../decisions/007-file-tools-workspace.md)（workspace 软边界，图片加载复用同一规则）、[ADR 008](../decisions/008-git-tool-policy.md)（提交自动化边界，不涉及本设计）、[008 §5.2](008-mcp-tools.md)（存储 vendor-neutral、Provider 负责 wire 映射——`ImagePart` 完全沿用该纪律）、[007 §5.5](007-agent-v1.md)（session 前向拒绝）、[015](015-context-compact.md)/[017](017-context-management.md)（上下文预算与压缩，图片计入估算）。
+- 人工评审记录：无。
+
+## 1. 背景与目标
+
+模型侧此前只接受纯文本：用户手上有截图、图表、照片时无法让模型"看一眼"。目标是在**零新依赖、不改传输层**的前提下，让 CLI 与 TUI 都能把本地图片作为用户消息的一部分发给 OpenAI 兼容网关。
+
+成功标准：
+
+1. `ask --image PATH`（可重复）与 TUI `/image <path>` 能把 png/jpeg/gif/webp 附图随下一条消息送出；模型确实收到（mock E2E 断言 `image_url` 块数）。
+2. 任何 accepted 的图片集合，其存储与请求体大小可预算：不产生"屏上承诺发送、提交时又静默丢弃"的状态（本文最核心的不变式，见 §4.3）。
+3. session 文件与旧二进制的前后向兼容按 007 §5.5 fail-closed：图片历史升 `schema_version=3`，旧构建拒绝而非丢图。
+4. 文本-only 会话的序列化、请求体、会话文件与 pre-026 **逐字节一致**（回归钩子）。
+
+## 2. 范围与非目标
+
+范围内：`ImagePart` 数据模型、base64/魔数嗅探纯函数、workspace 边界内的加载门禁、OpenAI `image_url` wire 映射、回合提交边界的历史裁剪（keep-turns + 字节预算）、`/context` 估算、CLI/TUI 双入口、`read_file` 对图片二进制给出定向提示。
+
+范围外（明确不做）：
+
+- **工具结果不返回图片**（`tools.hpp` 注释钉死）：Tool 消息在 OpenAI 线上必须 string content，数组 content 是被各网关验证不一致的形状（008 §9 R2 纪律）。需要图给模型看时走用户附件通道。
+- 不做图片上传端点/URL 引用模式：只支持 base64 data URL 内联，这是所有主流兼容网关的公共子集。
+- 不做 SVG：主流 vision 网关不接受（实现核对，2026-12-28）。
+- 不做模型 vision 能力探测：仓库模型元数据（models.dev 快照）只有上下文窗/推理档，没有 modality 位；凭现有数据无法可靠拒绝非 vision 模型，误判成本高于收益。发错模型的后果是一条网关 400，由既有错误路径呈现。能力门禁留作后续设计输入（见 §9 D5）。
+- 不做图片缩放/转码：引入像素处理依赖与行为不确定性；4 MiB/张 + 4 张/turn + 4 MiB/turn 的预算直接用拒绝表达。
+
+## 3. 数据模型与不变式
+
+```
+ImagePart { media_type; data_b64 }          // vendor-neutral，存储形态
+Message.images: vector<ImagePart>           // 仅 User 消息可携带（加载时强制）
+```
+
+- `content` 保持 string 且是单一事实来源：`attach_images` 把摘要标记行（`[image] path · fmt · size`）镜像进正文，转录、`/context`、`/compact`、markdown 导出全部无需感知图片即保持正确；payload 永不进屏幕、导出或日志。
+- 图片存在 ⇒ session `schema_version` 取 `max(…, 3)`（`kImageSchemaVersion`）；pre-026 构建读 v3 拒绝并提示升级（007 §5.5 前向拒绝）。
+- **不变式（本文存在的理由）**：CLI/TUI 接受的回合图片，提交裁剪至少要活到下一回合——即"store gate never silently discloses what the UI just promised to send"。该不变式由 §4.3 的两级门禁共同保证，修订 D1 修复了它在 TUI 路径的破口。
+
+## 4. 方案与关键取舍
+
+### 4.1 入口与生命周期
+
+- CLI：`ask --image PATH`（重复、`=` 两种写法），在 `--cwd` 解析后、任何网络动作前批量加载；任一失败整批拒绝并列出全部问题（partial attach 会让用户误信图已发送）。图片摘要行走 stderr，stdout 保持管道契约（008 §5.2）。无文字仅图合法（"look at this"）。
+- TUI：`/image <path>` 暂存（staging）至下一条消息，`/image`（无参）列出，`/image clear` 清空；`start_turn` 消费暂存，回合提交后不再粘着。会话切换清空暂存（附件属于暂存它的那个会话）。
+- 加载共用 `load_image_attachments`（数量/单张/总量三级门禁）与 `resolve_within_workspace`（ADR 007 软边界；魔数嗅探，文件名不作数——用户/模型可控的名字不是证据）。
+
+### 4.2 提交边界裁剪（`prune_images`）
+
+在 `run_turn` 提交点执行一次，live history 是唯一规则集（后续请求、session 文件、上下文读数全部继承该边界，不设第二套请求侧过滤）：
+
+1. **keep_turns**（默认 3，`image_keep_turns`/`MINI_AGENT_IMAGE_KEEP_TURNS`，0=回合即弃）：仅最近 N 个 User 回合保留 payload——模型早看过旧图，每轮重发数 MB 正是撑爆窗口的行为（pi / Claude Code 同类先例）。
+2. **byte_budget**（`kMaxImageSessionBytes`=6 MiB base64，常量、不可配）：窗口内最旧 payload 先丢，直到总量达标。选 6 MiB 是因为 `SessionStore::kMaxFileBytes`=10 MiB 的加载上限必须留足余量——超限 session 不可读，这是 ladder 存在的全部理由。
+
+被裁 payload 在正文替换为 `(dropped from context)` 标记行：告知模型，绝不静默。TUI 回合尾注 `images_dropped`（transcript hint + turn 日志字段）。
+
+### 4.3 门禁矩阵（修订 D1 的落点）
+
+| 门禁 | CLI `--image` | TUI `/image`（逐次暂存） |
+| --- | --- | --- |
+| 张数 ≤4/turn | `load_image_attachments` | 暂存前计数 + `image_stage_fits` |
+| 单张 ≤4 MiB | 同上 | 同上 |
+| 回合总量 ≤4 MiB | 同上（一批可见） | **`image_stage_fits`（D1 新增）**：对 `pending_images + candidate` 重算总量 |
+| 存储 ≤6 MiB base64 | `prune_images` 提交边界（共同兜底） | 同左 |
+
+初版实现的洞：TUI 每次 `/image` 只把**单张**送进 `load_image_attachments`，批内累计恒为 1，回合总量门禁形同虚设——四张 3.7 MiB 全部 "[ok] staged"，发出 20.8 MB 请求体（实测），提交时又被字节预算静默裁掉三张，正面违反 §3 不变式。`image_stage_fits` 是纯函数（无 I/O），单测与 dispatcher 共用同一规则集。
+
+### 4.4 wire 映射与兼容
+
+Provider 把中性 side field 映射为 OpenAI 多模态 parts：`content` → `[{type:text},{type:image_url,url:data:…}]`，文本在前，随后擦除 `images` 字段。文本-only 消息不进该分支——请求体逐字节不变（回归钩子有测试钉死）。加载侧 fail-closed：非数组/缺字段/非字符串/空值/非法 base64 全部拒绝；**非 User 角色携带 images 亦拒绝**（修订 D2：写入路径保证只有 User 携带，手工编辑的文件不允许把数组 content 偷渡进 Tool/Assistant 消息——strict gateway 会 400 整个 session 回放）。
+
+## 5. 配置与参数
+
+| 面 | 键 | 默认 | 语义 |
+| --- | --- | --- | --- |
+| config.json | `image_keep_turns` | 3（默认不落盘） | 提交后保留 payload 的最近 User 回合数；0 合法（回合即弃）；负数/垃圾回落 |
+| env | `MINI_AGENT_IMAGE_KEEP_TURNS` | — | 同上；非数字/超 6 位忽略；钳到 1024（超大=不按回合龄裁剪，字节预算仍兜底） |
+| 常量 | `kMaxImageBytes` 4 MiB / `kMaxImagesPerTurn` 4 / `kMaxImageTurnBytes` 4 MiB / `kMaxImageSessionBytes` 6 MiB / `kImageTokenEstimate` 1400 | — | 存储协议级数字，有意不开放配置：与 10 MiB 加载上限联动，改一个要同时核对另一处 |
+
+## 6. 异常与安全
+
+- 图片路径走 ADR 007 workspace 边界（`..`、绝对越界、symlink 逃逸全部先拒再碰文件）；嗅探基于内容，文件名不参与判定。
+- payload 不进屏幕/日志/导出/transcript 正文（只有摘要行）；markdown 导出有测试钉死。
+- 存储失败不再写坏档（修订 D3 的一部分）：`SessionStore::save`/`save_backup` 在写 tmp 前对照 `kMaxFileBytes`，超限**拒绝保存**并提示 `/compact`，上一份盘上状态保持可读。此前 ladder 只约束图片自身，"6 MiB 图 + 长转录"仍能写出自己读不回来的文件，且报错教用户 `session rm`（等于劝删数据）。
+- 失败/中断回合归还暂存（修订 D2 主体，见 §9 D1）：`run_turn` 成功才动存储历史，故失败的暂存附件交还 `pending_images` 并回显 hint；用户召回重发时请求与第一次**完全一致**（实测 images-per-request `[1,1]`），不再出现"错误回显带 `[image]` 标记、重发却悄悄丢图"的三角矛盾。
+- `prune_tool_outputs`（/compact 摘要区）只改写 Tool 正文、不触碰 images 向量——摘要区里的图片 payload 会原样进入 compact 请求体。接受：compact 是低频手动操作，转录每消息截断 1500 字符，且 keep_turns 已把窗口外 payload 基本清空。
+
+## 7. 兼容性与发布
+
+- 旧 session（v1/v2）读取不受影响；文本-only 会话保存仍是原版本。
+- 含图 session 从此只能被本构建及更新者读取（schema 3 前向拒绝，007 §5.5）。
+- `Message` 增加第五成员后补了显式四参构造，全部既有聚合初始化点不变（`-Werror=missing-field-initializers` 兼容）。
+- 无新依赖、无传输层改动；`CMakeLists.txt` 仅新增 `src/core/image.cpp`。
+
+## 8. 验证（2026-12-28 已执行）
+
+| 项 | 命令 | 结果 |
+| --- | --- | --- |
+| 构建 + 单测（gcc debug） | `python3 scripts/cpp_check.py --preset linux-gcc-debug` | 通过（CTest 3/3；`test_image_input` 新增 stage-fit/角色/保存上限用例） |
+| 构建 + 单测（gcc release，-Werror） | `python scripts/cpp_check.py --preset linux-gcc-release --warnings-as-errors` | 通过 |
+| tidy + ASan（clang debug） | `python3 scripts/cpp_check.py --preset linux-clang-debug --tidy --sanitizers` | exit 0；image.cpp 新增告警清零（详见 §9 D4） |
+| TUI pty 冒烟 | `python3 tests/pty_tui_smoke.py ./build/linux-gcc-debug/mini-agent` | 全绿（026 段含修订 A/B 新断言） |
+| CLI pty 冒烟 | `python3 tests/pty_cli_smoke.py ./build/linux-gcc-debug/mini-agent` | 全绿 |
+| 真实 wire 体 | `--debug` 抓包核对 parts 数组/data URL/字段擦除 | 形状正确（分析轮已取证） |
+| 预算越界复现 | 4×3.7 MiB 经 `/image` 暂存 | 修复前：4 张全 staged、20.8 MB 请求、提交裁 3；修复后：第 2 张起 "[error] …per turn"，listing 仅 1 张 |
+| 失败回合归还 | `/image` + `IMGFAIL` 500 后重发 | 修复前第二次请求 0 图；修复后 `[1,1]`，屏上有 "kept for your next message" |
+| 保存上限 | 构造 >10 MiB session 触发 save | 拒绝保存、报 "MiB load limit…/compact"、无 tmp 残留、原档完好 |
+| 未验证 | 真实 vision 网关（非 mock）、Windows（不支持）、macOS（024 已移出） | 如实标注；mock 断言只证明线形，不证明任何特定网关的宽容度 |
+
+## 9. 实现偏差与已知限制
+
+修订（相对 `c6d5852` 初版）：
+
+- **D1（修复）**：TUI 逐次暂存绕过回合字节预算 → `image_stage_fits` 三级复验（§4.3）。
+- **D2（修复）**：失败/中断回合吞掉暂存图片 + 加载不校验消息角色 → `TurnResult::images_returned` 归还、`chat_from_json` 角色门禁（§6）。
+- **D3（修复）**：`save`/`save_backup` 可写出加载器拒收的文件 → 写前 `kMaxFileBytes` 拒绝（§6）。
+- **D4（修复）**：`TurnOptions::image_session_bytes` 是无人赋值的死参数 → 删除，字节预算固定为 `kMaxImageSessionBytes` 常量并在 loop.hpp 注释写明"这是存储协议决策，不是回合选项"；顺带清零 image.cpp 的 tidy 新增告警、格式化新代码块、拆开混入的 models.dev 数据刷新（提交卫生，见交付说明）。
+- **D5（不做，记录）**：非 vision 模型无门禁（§2）；`kImageTokenEstimate`=1400 是粗估常数，各网关真实计费形状不同；6 MiB 图片 + 长转录仍可触发保存拒绝（D3 把它变成显式错误而非不可读档，进一步的用户侧瘦身工具未建）。
+- **D6（不做，记录）**：`/compact` 摘要区不清图片 payload（§6）；`MINI_AGENT_IMAGE_KEEP_TURNS` 仅 env/config，TUI 无 `/image keep` 即时开关（config 文件编辑可用）。
+
+## 最终核对
+
+- §3 不变式在 CLI、TUI、提交、保存、加载五个面上均有对应门禁与测试（§8）。
+- 文本-only 路径字节级回归钩子、schema v3 前向拒绝、payload 不落屏/日志/导出——三条硬约束各由至少一条 agent_test 断言钉死。
+- 未获人工批复的取舍：D5/D6 的"不做"、字节常量的具体数值。推进方式为 AI 务实默认（design-first），待维护者评审。

@@ -16,7 +16,7 @@ mini-agent：C++17 单二进制终端 AI Agent（OpenAI 兼容 SSE + 工具审�
 | --- | --- | --- |
 | src/cli | 入口/子命令/退出码 | cli_main / cli_commands / cli_common |
 | src/tui | 自绘 TUI | tui.cpp(主循环) / tui_slash.hpp / tui_frame.hpp / tui_turn / tui_workers / tui_sidebar / tui_preview / tui_input / tui_screen.hpp / tui_render.cpp |
-| src/core | 内核 | loop(run_turn) / chat / session(+serde) / config / context / log |
+| src/core | 内核 | loop(run_turn) / chat / image(026 纯函数) / session(+serde) / config / context / log |
 | src/provider | OpenAI 兼容 | provider_openai / provider_parse / models_dev |
 | src/tools | 工具层 | tools(registry+bash) / tools_file / tools_git / subprocess / workspace / diff |
 | src/mcp | MCP 客户端 | mcp_rpc / mcp_stdio / mcp_http |
@@ -64,6 +64,10 @@ pty 支持 `--grep <标签>` 只门禁匹配断言；等待已自适应（勿改
 - **C++ 拆文件**：新 TU 需显式 POSIX 头（fcntl/unistd 等），不靠传递包含。
 - **终端前景交接（025 shell escape）**：`tcsetpgrp` 切到非前景组会触发 SIGTTOU（默认动作是停住我们自己）→ 切换期间必须 `signal(SIGTTOU, SIG_IGN)`，否则进程停在交出终端那一步，waitpid/收回都不执行，父 shell 拿到一个 raw 模式的 tty。**收回终端要在 `raw.resume()` 之前**：仍在背景组里时 `tcsetattr` 返回 EIO，会话看起来活着但按键全无反应。子进程需把 SIGINT 等复位 `SIG_DFL`（我们的 `SIG_IGN` 会跨 exec 继承）。
 - **pty 断言的列合成**：侧栏开启后每行都带右列（`... | workspace`），行尾匹配会失效；按内容列判断要用行首（`startswith("> z ")`），别用 `endswith`。
+- **逐次暂存绕过批量门禁（026）**：TUI `/image` 每次只把**一张**图送进 `load_image_attachments`，批内累计恒为 1——回合总量/张数门禁必须对 `pending_images + candidate` 重算（`image_stage_fits`），否则四张 3.7 MiB 全部 "[ok] staged"、提交时又被字节预算静默裁掉。批量入口与逐次暂存入口共用规则集，别只改一边。
+- **成功才提交的副作用（026）**：`run_turn` 失败/中断时存储历史不动，但 `TurnOptions.images` 的消耗发生在 `start_turn`——失败路径必须把暂存交还 UI（`TurnResult::images_returned`），否则 ↑ 召回重发会静默丢图。同理任何"提交边界才生效"的新副作用都要想清楚失败回滚。
+- **写前读回上限（026）**：`kMaxFileBytes` 是加载硬上限——任何让 session 变大的新特性都要在 `save`/`save_backup` 写前对照，否则产出自己读不回来的档；图片预算（6 MiB）与它之间的余量会被长转录吃掉。
+- **TUI 行宽截断**：80 列终端下 `screen.commit` 长行会被截，错误文案要把**结论和出路放在前 ~75 列内**（026 stage-fit 文案第一版因此挂过 pty 断言）。
 
 ## 6. 当前状态与剩余工作
 
