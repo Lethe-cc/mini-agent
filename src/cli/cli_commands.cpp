@@ -369,9 +369,8 @@ int cmd_ask(int argc, char** argv) {
                       << " earlier image payload(s) dropped from the stored "
                          "history (image_keep_turns / session budget)\n";
         }
-        if (budget_exhausted)
-            std::cerr << "note: tool round limit reached ("
-                      << config.max_tool_rounds
+        if (budget_exhausted) // impossible with -1: no closing round exists
+            std::cerr << "note: tool round limit reached (" << config.max_tool_rounds
                       << "); run another prompt to keep going, or raise "
                          "max_tool_rounds in config.json\n";
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(

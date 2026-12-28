@@ -106,7 +106,12 @@ std::string run_turn(Chat& chat, Provider& provider, std::string_view user_input
     bool usage_seen = false;
     ActualReasoning turn_reasoning; // v4.2
 
-    for (std::size_t round = 0; round <= options.max_tool_rounds; ++round) {
+    // kUnlimitedToolRounds: the guard keeps the induction honest (round++
+    // would UB-overflow at SIZE_MAX), last_round effectively never fires --
+    // tools stay advertised until the model stops on its own.
+    for (std::size_t round = 0;
+         options.max_tool_rounds == kUnlimitedToolRounds || round <= options.max_tool_rounds;
+         ++round) {
         const bool last_round = round == options.max_tool_rounds;
         std::string tools_for_round = (tools_enabled && !last_round) ? tools_json : std::string();
         if (tools_enabled && last_round) {

@@ -968,10 +968,15 @@ def main():
     # 2026-12-23 regression (maintainer report): a stubborn tool-closing model
     # (qwen shape: every round requests a tool INCLUDING the final no-tools
     # round, empty text) must NOT end on a blank "AI:" -- the turn reports the
-    # round budget instead. Own process, approvals off via env (8 rounds).
+    # round budget instead. Own process, approvals off via env. The budget
+    # stays pinned to 8 through the config file: the DEFAULT moved to 128
+    # (2026-12-29), and a 128-round stub turn would blow the smoke window.
     budget_dir = "/tmp/mini_agent_pty_smoke_budget"
     subprocess.run(["rm", "-rf", budget_dir], check=False)
     os.makedirs(budget_dir)
+    with open(budget_dir + "/config.json", "w") as handle:
+        json.dump({"schema_version": 2, "providers": {},
+                   "active_provider": "", "max_tool_rounds": 8}, handle)
     bud_env = dict(env, MINI_AGENT_SESSION_DIR=budget_dir + "/sess",
                    MINI_AGENT_LOG=budget_dir + "/agent.log",
                    MINI_AGENT_CONFIG=budget_dir + "/config.json",

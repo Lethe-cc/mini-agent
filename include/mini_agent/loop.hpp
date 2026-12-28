@@ -13,12 +13,19 @@
 
 namespace mini_agent {
 
+// max_tool_rounds sentinel (config.json spells it -1; AppConfig carries it):
+// the loop never reaches its closing round, tools stay advertised until the
+// model stops on its own. The context window becomes the only limit --
+// /compact is the user's lever then, the loop sets none.
+constexpr std::size_t kUnlimitedToolRounds = ~static_cast<std::size_t>(0);
+
 // v2 loop options (design 008 section 5.2). All-default TurnOptions ==
 // exact v1 single-shot behavior (regression hook, section 7).
 struct TurnOptions {
     // nullptr or empty registry -> no tools are advertised at all.
     ToolRegistry* tools = nullptr;
-    std::size_t max_tool_rounds = 8;
+    // kUnlimitedToolRounds (config.json -1) == no budget, no closing round.
+    std::size_t max_tool_rounds = 128;
     // Asked once per invocation before execution. Empty approver + non-
     // empty registry == auto-allow (CLI `ask --tools auto` and tests);
     // the interactive default is an approver that prompts (ADR 006).

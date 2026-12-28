@@ -1578,6 +1578,74 @@ void test_max_tool_rounds() {
         }
     }
     check(last_ok, "stored tail assistant carries no pending tool_calls");
+
+    // kUnlimitedToolRounds (config.json -1): no closing round exists -- the
+    // loop runs until the MODEL stops, tools are advertised on every single
+    // request, and the budget flag can never fire. Ten tool rounds (past the
+    // old 8-round ceiling) prove both halves: the run is not cut short and
+    // no tools-stripped summary request is ever made.
+    struct SlowStopper final : Provider {
+        int n = 0;
+        std::vector<std::string> tools_seen;
+        std::string complete(const Chat&, const std::function<void(std::string_view)>&,
+                             const ShouldAbort&) override {
+            return "";
+        }
+        CompletionResult complete_chat(const Chat&, const std::string& tools,
+                                       const std::function<void(std::string_view)>&,
+                                       const ShouldAbort&) override {
+            tools_seen.push_back(tools);
+            ++n;
+            if (n <= 10)
+                return CompletionResult{
+                    "", {ToolCall{"u" + std::to_string(n), "echo", "{}"}}, {}, {}};
+            return CompletionResult{"stopped on its own", {}, {}, {}};
+        }
+    } stopper;
+    Chat free_budget;
+    TurnOptions free_options;
+    free_options.tools = registry.get();
+    free_options.max_tool_rounds = kUnlimitedToolRounds;
+    bool free_flag = false;
+    free_options.budget_exhausted_out = &free_flag;
+    const std::string free_text = run_turn(
+        free_budget, stopper, "go", [](std::string_view) {}, [] { return false; }, free_options);
+    check(free_text == "stopped on its own", "unlimited: the turn ends when the model stops");
+    check(!free_flag, "unlimited: the budget flag can never fire");
+    check(stopper.tools_seen.size() == 11,
+          "unlimited: one request per tool round + the model's own final round");
+    bool every_request_had_tools = true;
+    for (const auto& tools : stopper.tools_seen)
+        every_request_had_tools = every_request_had_tools && !tools.empty();
+    check(every_request_had_tools, "unlimited: no tools-stripped closing round is ever injected");
+}
+
+void test_tool_rounds_config() {
+    // 2026-12-29: default 128 (old 8), -1 = unlimited sentinel, round trip.
+    using namespace mini_agent;
+    std::string error;
+    AppConfig base;
+    check(base.max_tool_rounds == 128, "config: default is 128 rounds");
+    check(config_to_json(base).find("max_tool_rounds") == std::string::npos,
+          "config: the default stays omitted from the file");
+    auto plain = config_from_json(R"({"max_tool_rounds":16})", &error);
+    check(plain && plain->max_tool_rounds == 16, "config: positive budget loads");
+    auto neg = config_from_json(R"({"max_tool_rounds":-1})", &error);
+    check(neg && neg->max_tool_rounds == kUnlimitedToolRounds, "config: -1 maps to unlimited");
+    const auto round_text = config_to_json(*neg);
+    check(round_text.find("\"max_tool_rounds\": -1") != std::string::npos,
+          "config: unlimited persists as the -1 spelling");
+    auto back = config_from_json(round_text, &error);
+    check(back && back->max_tool_rounds == kUnlimitedToolRounds,
+          "config: -1 survives the write/read round trip");
+    auto zero = config_from_json(R"({"max_tool_rounds":0})", &error);
+    check(zero && zero->max_tool_rounds == 128, "config: 0 falls back to the default");
+    auto junk = config_from_json(R"({"max_tool_rounds":"lots"})", &error);
+    check(junk && junk->max_tool_rounds == 128, "config: garbage falls back to the default");
+    auto huge = config_from_json(R"({"max_tool_rounds":99999999999})", &error);
+    check(huge && huge->max_tool_rounds == 128, "config: absurd size falls back");
+    auto neg2 = config_from_json(R"({"max_tool_rounds":-5})", &error);
+    check(neg2 && neg2->max_tool_rounds == 128, "config: only -1 means unlimited");
 }
 
 void test_mcp_cli_specs() {
@@ -4221,6 +4289,7 @@ int main() {
     test_session_schema_bumps_for_tools();
     test_tool_loop_rounds_and_commit();
     test_max_tool_rounds();
+    test_tool_rounds_config();
     test_run_bash_and_helpers();
     test_config_v2_fields();
     test_mcp_cli_specs();

@@ -6,7 +6,7 @@
 
 | 能力 | 形态 | 默认策略 |
 | --- | --- | --- |
-| 工具调用循环 | `run_turn` 内层循环：模型请求 tool_calls → 审批 → 执行 → Tool 消息回填 → 再请求，直至最终文本 | 上限 8 轮（`max_tool_rounds`） |
+| 工具调用循环 | `run_turn` 内层循环：模型请求 tool_calls → 审批 → 执行 → Tool 消息回填 → 再请求，直至最终文本 | 上限 128 轮（`max_tool_rounds`，2026-12-29 起；`-1` = 不限） |
 | 命令执行 | 内置工具 `run_bash`（`/bin/bash -lc`，合并 stdout+stderr，超时杀进程组，输出 32 KiB 首尾截断） | 逐次人工确认 |
 | 外部工具 | MCP 客户端，stdio 与 Streamable HTTP 两种传输；server 工具以 `server__tool` 进入同一注册表 | 逐次人工确认 |
 | 会话注入 | `--mcp NAME=SPEC` 运行时增改 server（不落盘） | — |
@@ -23,7 +23,7 @@
   "base_url": "https://…", "api_key": "…", "model": "…",
   "tool_approval": "ask",
   "tool_allowlist": ["dev__read_wiki_structure"],
-  "max_tool_rounds": 8,
+  "max_tool_rounds": 128,
   "tool_timeout_seconds": 30,
   "mcp_servers": {
     "fs":   { "transport": "stdio", "command": "npx",
@@ -85,7 +85,7 @@ mini-agent run [--session ID] [--new] [--temp] [--mcp NAME=SPEC]
 
 - 回合内含任何工具消息时 session 文件自动写 `schema_version: 2`；v1 二进制读到会明确拒绝并提示升级（不会静默丢工具数据）。
 - 失败回合仍不留脏历史：Provider 错误/中断时消息不落盘；但**已执行工具的副作用不会回滚**，错误行下会注明本回合已执行过工具。
-- 回合上限：达到 `max_tool_rounds` 后以无工具请求收尾总结（临时 system 注记不持久化）。
+- 回合上限：达到 `max_tool_rounds`（默认 128）后以无工具请求收尾总结（临时 system 注记不持久化）；config 写 `-1` 则不限轮数——无收尾轮、模型自己停，唯一上限变成上下文窗口（`/compact` 减负）。
 
 ## 6. 安全边界
 

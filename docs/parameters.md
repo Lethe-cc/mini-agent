@@ -220,7 +220,7 @@ mini-agent --help | --version
 | `workspace` | string | 空（=进程 cwd） | ⚠ 类型错→空 | v3 工具根目录 |
 | `tool_approval` | string | `"ask"` | ❌ 非 `ask/allowlist/off` 拒绝 | TUI 审批档位 |
 | `tool_allowlist` | string[] | `[]` | ❌ 非字符串数组拒绝 | `allowlist` 档的放行名单（工具名，含 `server__tool`） |
-| `max_tool_rounds` | int>0 | 8 | ⚠ 回落 8 | 单回合工具循环上限；到顶后以无工具请求收尾。收尾轮若模型仍回工具调用（qwen 实测会），调用被剥离不落历史，TUI/CLI 显式提示"轮次上限已达，再发一条消息继续"（2026-12-23 修复静默空 `AI:`） |
+| `max_tool_rounds` | int>0 或 `-1` | 128 | ⚠ 0/其他负数/超 2^32/垃圾回落 128 | 单回合工具循环上限（2026-12-29 起默认 128，旧版 8）；到顶后以无工具请求收尾。收尾轮若模型仍回工具调用（qwen 实测会），调用被剥离不落历史，TUI/CLI 显式提示"轮次上限已达，再发一条消息继续"（2026-12-23 修复静默空 `AI:`）。**`-1` = 不限轮数**：无收尾轮、工具一直 advertised 到模型自己停，预算提示不可能出现；此时唯一上限是上下文窗口（`/compact` 是减负手段），长回合的 token 花费与撞窗风险自担 |
 | `tool_timeout_seconds` | int>0 | 30 | ⚠ 回落 30 | 单次工具执行超时（`run_bash` 可被参数覆盖） |
 | `image_keep_turns` | int≥0 | 3 | ⚠ 负数/垃圾回落 3 | **026 图片保留回合数**（[设计 026](design/026-image-input.md) §5）：默认值 3 不落盘，0 合法并持久为 0（图片不超出发送回合）；env `MINI_AGENT_IMAGE_KEEP_TURNS` 优先（[§3.1](#31-全表)） |
 | `log_file` | string | 空（=默认 /tmp 路径） | ⚠ 类型错→空 | 元数据日志路径；`"off"` 关闭 |

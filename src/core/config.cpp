@@ -1,10 +1,13 @@
 #include "mini_agent/config.hpp"
 
+#include "mini_agent/loop.hpp" // kUnlimitedToolRounds (config.json -1 sentinel)
+
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -351,8 +354,15 @@ std::string config_to_json(const AppConfig& config) {
         root["tool_approval"] = config.tool_approval;
     if (!config.tool_allowlist.empty())
         root["tool_allowlist"] = config.tool_allowlist;
-    if (config.max_tool_rounds != 8)
-        root["max_tool_rounds"] = config.max_tool_rounds;
+    if (config.max_tool_rounds != 128) {
+        // 128 is the default (omitted); the unlimited sentinel persists as
+        // -1 -- the file format keeps the signed spelling the maintainer
+        // reads, the loader maps it back to kUnlimitedToolRounds.
+        if (config.max_tool_rounds == kUnlimitedToolRounds)
+            root["max_tool_rounds"] = -1;
+        else
+            root["max_tool_rounds"] = config.max_tool_rounds;
+    }
     if (config.tool_timeout_seconds != 30)
         root["tool_timeout_seconds"] = config.tool_timeout_seconds;
     // 026: written only when it differs from the default (3); 0 is legal and
@@ -509,7 +519,16 @@ std::optional<AppConfig> config_from_json(std::string_view text, std::string* er
             return static_cast<std::size_t>(it->get<int64_t>());
         return fallback;
     };
-    config.max_tool_rounds = get_size("max_tool_rounds", config.max_tool_rounds);
+    // max_tool_rounds beyond get_size: positive = budget, -1 = unlimited
+    // (kUnlimitedToolRounds), anything else (0, garbage, huge) falls back
+    // to the default 128 like every other get_size field.
+    if (auto it = parsed.find("max_tool_rounds"); it != parsed.end() && it->is_number_integer()) {
+        const auto v = it->get<int64_t>();
+        if (v == -1)
+            config.max_tool_rounds = kUnlimitedToolRounds;
+        else if (v > 0 && static_cast<uint64_t>(v) <= UINT32_MAX)
+            config.max_tool_rounds = static_cast<std::size_t>(v);
+    }
     config.tool_timeout_seconds = get_size("tool_timeout_seconds", config.tool_timeout_seconds);
     // 026: unlike the getters above, 0 is a legal value here (drop image
     // payloads as soon as the turn commits: nothing persists into the

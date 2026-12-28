@@ -6,7 +6,7 @@
 // models.dev v1 context-window catalog, compact TSV:
 //   base_url \t model_id \t context_tokens \t output_tokens(0=unknown)
 // Source: https://models.dev/api.json (MIT, anomalyco/models.dev)
-// Rows: 9028
+// Rows: 9033
 namespace mini_agent {
 
 #if defined(__clang__)
@@ -1990,6 +1990,7 @@ https://api.fireworks.ai/inference/v1	accounts/fireworks/routers/glm-5p3-flex-sp
 https://api.fireworks.ai/inference/v1	accounts/fireworks/routers/glm-5p3-spot	1048573	262144
 https://api.fireworks.ai/inference/v1	accounts/fireworks/routers/glm-5p3-us	1048573	262144
 https://api.fireworks.ai/inference/v1	accounts/fireworks/routers/glm-5p3-us-spot	1048573	262144
+https://api.fireworks.ai/inference/v1	accounts/fireworks/routers/glm-5p4-spot	1048573	131072
 https://api.fireworks.ai/inference/v1	accounts/fireworks/routers/glm-fast-latest	1048572	262144
 https://api.fireworks.ai/inference/v1	accounts/fireworks/routers/glm-flash-latest	1048573	131072
 https://api.fireworks.ai/inference/v1	accounts/fireworks/routers/glm-latest	1048573	262144
@@ -2623,7 +2624,6 @@ https://api.kilo.ai/api/gateway	nex-agi/nex-ic	262144	235929
 https://api.kilo.ai/api/gateway	nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free	256000	65536
 https://api.kilo.ai/api/gateway	nvidia/nemotron-3-super-120b-a12b	256000	16384
 https://api.kilo.ai/api/gateway	nvidia/nemotron-3-ultra-550b-a55b	262144	128000
-https://api.kilo.ai/api/gateway	nvidia/nemotron-3-ultra-550b-a55b:free	1000000	65536
 https://api.kilo.ai/api/gateway	nvidia/nemotron-3.5-lightning	262144	131072
 https://api.kilo.ai/api/gateway	nvidia/nemotron-3.5-lightning:free	1000000	65000
 https://api.kilo.ai/api/gateway	nvidia/nemotron-3.5-super-vl	1048576	1048575
@@ -2817,7 +2817,7 @@ https://api.kilo.ai/api/gateway	tencent/hy3	262144	262144
 https://api.kilo.ai/api/gateway	tencent/hy4	1048576	65536
 https://api.kilo.ai/api/gateway	tencent/hy4-flash	262144	64000
 https://api.kilo.ai/api/gateway	tencent/hy4-preview	1024000	64000
-https://api.kilo.ai/api/gateway	tencent/hy4.1-flash	1048576	131072
+https://api.kilo.ai/api/gateway	tencent/hy4.1-flash	1048576	524288
 https://api.kilo.ai/api/gateway	tencent/hy4.1-flash:tee	1048576	65536
 https://api.kilo.ai/api/gateway	thedrummer/cydonia-24b-v4.1	131072	117964
 https://api.kilo.ai/api/gateway	thedrummer/skyfall-36b-v2	32768	29491
@@ -3203,6 +3203,7 @@ https://api.llmgateway.io/v1	deepinfra/hy4-flash	1048576	131072
 https://api.llmgateway.io/v1	deepinfra/inkling-2-mini	1048576	1048576
 https://api.llmgateway.io/v1	deepinfra/inkling-2-small	1048576	1048576
 https://api.llmgateway.io/v1	deepinfra/ling-3.2-flash	262144	262144
+https://api.llmgateway.io/v1	deepinfra/ling-3.3-flash	262144	262144
 https://api.llmgateway.io/v1	deepinfra/mimo-v2.6-flash	1048576	65536
 https://api.llmgateway.io/v1	deepinfra/mimo-v2.6-pro	1048576	65536
 https://api.llmgateway.io/v1	deepinfra/minimax-m3	524288	524288
@@ -3434,10 +3435,12 @@ https://api.llmgateway.io/v1	kimi-k3.1-pro-abliterated	1048576	1048576
 https://api.llmgateway.io/v1	kimi-k3.1-pro-cyber	1048576	1048576
 https://api.llmgateway.io/v1	kimi-k3.1-pro-highspeed	1048576	1048576
 https://api.llmgateway.io/v1	kimi-k3.1-pro-prime	1048576	1048576
+https://api.llmgateway.io/v1	kimi-k3.2-flash	1048576	1048576
 https://api.llmgateway.io/v1	kolibri-1	262144	262144
 https://api.llmgateway.io/v1	ling-3.0-flash	262144	262144
 https://api.llmgateway.io/v1	ling-3.1-flash	1000000	32768
 https://api.llmgateway.io/v1	ling-3.2-flash	262144	32768
+https://api.llmgateway.io/v1	ling-3.3-flash	262144	262144
 https://api.llmgateway.io/v1	luminal/deepseek-v4.1-flash	1000000	393216
 https://api.llmgateway.io/v1	meta/muse-ember-1.0	1048576	524288
 https://api.llmgateway.io/v1	meta/muse-ember-1.1	1048576	524288
@@ -3961,12 +3964,14 @@ https://api.moonshot.ai/v1	kimi-k2.7-code-highspeed	262144	262144
 https://api.moonshot.ai/v1	kimi-k3	1048576	1048576
 https://api.moonshot.ai/v1	kimi-k3.1-pro	1048576	1048576
 https://api.moonshot.ai/v1	kimi-k3.1-pro-highspeed	1048576	1048576
+https://api.moonshot.ai/v1	kimi-k3.2-flash	1048576	1048576
 https://api.moonshot.cn/v1	kimi-k2.6	262144	262144
 https://api.moonshot.cn/v1	kimi-k2.7-code	262144	262144
 https://api.moonshot.cn/v1	kimi-k2.7-code-highspeed	262144	262144
 https://api.moonshot.cn/v1	kimi-k3	1048576	1048576
 https://api.moonshot.cn/v1	kimi-k3.1-pro	1048576	1048576
 https://api.moonshot.cn/v1	kimi-k3.1-pro-highspeed	1048576	1048576
+https://api.moonshot.cn/v1	kimi-k3.2-flash	1048576	1048576
 https://api.morphllm.com/v1	auto	32000	32000
 https://api.morphllm.com/v1	morph-dsv41flash	1048576	1048576
 https://api.morphllm.com/v1	morph-dsv41flash-1017	1048576	1048576
@@ -5354,7 +5359,7 @@ https://api.trustedrouter.com/v1	deepseek/deepseek-v4-pro	1048576	393216
 https://api.trustedrouter.com/v1	deepseek/deepseek-v4-pro-0423	1048576	393216
 https://api.trustedrouter.com/v1	deepseek/deepseek-v4-pro-0813	1048576	262144
 https://api.trustedrouter.com/v1	deepseek/deepseek-v4.1-flash	1048576	384000
-https://api.trustedrouter.com/v1	deepseek/deepseek-v4.1-flash-1017	1048576	384000
+https://api.trustedrouter.com/v1	deepseek/deepseek-v4.1-flash-1017	1048576	393216
 https://api.trustedrouter.com/v1	deepseek/deepseek-v4.1-flash-1017-fast	1048576	262144
 https://api.trustedrouter.com/v1	deepseek/deepseek-v4.1-flash-1214	1048576	393216
 https://api.trustedrouter.com/v1	deepseek/deepseek-v4.1-flash-1214-fast	1048576	262144
@@ -6938,6 +6943,7 @@ https://nano-gpt.com/api/v1	deepseek/deepseek-v4.1-flash-1214-abliterated	104857
 https://nano-gpt.com/api/v1	deepseek/deepseek-v4.1-flash-1214-uncensored	1048576	256000
 https://nano-gpt.com/api/v1	deepseek/deepseek-v4.1-flash-1214-uncensored:thinking	1048576	256000
 https://nano-gpt.com/api/v1	deepseek/deepseek-v4.1-flash-1214:thinking	1048576	393216
+https://nano-gpt.com/api/v1	deepseek/deepseek-v4.1-flash-abliterated-fast	262144	128000
 https://nano-gpt.com/api/v1	deepseek/deepseek-v4.1-flash-uncensored	1048576	65536
 https://nano-gpt.com/api/v1	deepseek/deepseek-v4.1-flash-uncensored:thinking	1048576	65536
 https://nano-gpt.com/api/v1	deepseek/deepseek-v4.1-flash:thinking	1048576	384000
@@ -7752,7 +7758,7 @@ https://openrouter.ai/api/v1	deepseek/deepseek-v4-flash-vision-exp	1048576	26214
 https://openrouter.ai/api/v1	deepseek/deepseek-v4-pro	1048576	393216
 https://openrouter.ai/api/v1	deepseek/deepseek-v4-pro-0813	1048576	393216
 https://openrouter.ai/api/v1	deepseek/deepseek-v4.1-flash	1048576	384000
-https://openrouter.ai/api/v1	deepseek/deepseek-v4.1-flash-1017	1048576	393216
+https://openrouter.ai/api/v1	deepseek/deepseek-v4.1-flash-1017	1048576	384000
 https://openrouter.ai/api/v1	deepseek/deepseek-v4.1-flash-1017:tee	1048576	384000
 https://openrouter.ai/api/v1	deepseek/deepseek-v4.1-flash-1214	1048576	384000
 https://openrouter.ai/api/v1	deepseek/deepseek-v4.1-flash-1214:tee	1048576	65536
@@ -7820,7 +7826,7 @@ https://openrouter.ai/api/v1	meta-llama/llama-4-scout	327680	16384
 https://openrouter.ai/api/v1	meta-llama/llama-guard-4-12b	163840	16384
 https://openrouter.ai/api/v1	meta/muse-ember	1048576	524288
 https://openrouter.ai/api/v1	meta/muse-ember-1.1	1048576	524288
-https://openrouter.ai/api/v1	meta/muse-glimmer-1.5	1048576	65536
+https://openrouter.ai/api/v1	meta/muse-glimmer-1.5	1048576	1048576
 https://openrouter.ai/api/v1	meta/muse-glimmer-1.5:tee	1048576	65536
 https://openrouter.ai/api/v1	meta/muse-glimmer-30b	131072	16384
 https://openrouter.ai/api/v1	meta/muse-spark-1.1	1048576	131072
@@ -8260,7 +8266,6 @@ https://router.huggingface.co/v1	Qwen/Qwen2.5-VL-72B-Instruct	128000	8192
 https://router.huggingface.co/v1	Qwen/Qwen3-14B	40960	32768
 https://router.huggingface.co/v1	Qwen/Qwen3-235B-A22B-Instruct-2507	262144	16384
 https://router.huggingface.co/v1	Qwen/Qwen3-30B-A3B	40960	16384
-https://router.huggingface.co/v1	Qwen/Qwen3-30B-A3B-Instruct-2507	262144	16384
 https://router.huggingface.co/v1	Qwen/Qwen3-32B	40960	16384
 https://router.huggingface.co/v1	Qwen/Qwen3-Coder-30B-A3B-Instruct	262144	65536
 https://router.huggingface.co/v1	Qwen/Qwen3-Coder-480B-A35B-Instruct	262144	65536
@@ -8290,7 +8295,7 @@ https://router.huggingface.co/v1	deepseek-ai/DeepSeek-R1-0528	163840	32768
 https://router.huggingface.co/v1	deepseek-ai/DeepSeek-V3	163840	8192
 https://router.huggingface.co/v1	deepseek-ai/DeepSeek-V3-0324	131072	131072
 https://router.huggingface.co/v1	deepseek-ai/DeepSeek-V3.1	163840	8192
-https://router.huggingface.co/v1	deepseek-ai/DeepSeek-V3.2	163840	65536
+https://router.huggingface.co/v1	deepseek-ai/DeepSeek-V3.2	163840	32768
 https://router.huggingface.co/v1	deepseek-ai/DeepSeek-V4-Flash	1048576	384000
 https://router.huggingface.co/v1	deepseek-ai/DeepSeek-V4-Flash-0731	1048576	384000
 https://router.huggingface.co/v1	deepseek-ai/DeepSeek-V4-Flash-Vision-Exp	1048576	384000

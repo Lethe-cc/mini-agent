@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -94,7 +95,12 @@ struct AppConfig {
     // human-in-the-loop per ADR 006), "allowlist", "off".
     std::string tool_approval = "ask";
     std::vector<std::string> tool_allowlist;
-    std::size_t max_tool_rounds = 8;
+    // Tool-round budget per user turn. Raised 8 -> 128 (maintainer request
+    // 2026-12-29): long read->edit->test chains hit the old ceiling on
+    // real tasks. config.json -1 maps to loop.hpp kUnlimitedToolRounds
+    // (no closing round at all); context growth is then the user's to
+    // manage (/compact).
+    std::size_t max_tool_rounds = 128;
     std::size_t tool_timeout_seconds = 30;
     // 026 (design 026 §4): how many committed User turns keep image payloads
     // in the history (and therefore in later requests / the session file).

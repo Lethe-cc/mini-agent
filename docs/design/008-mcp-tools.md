@@ -197,7 +197,7 @@ MCP server **惰性启动**：首次出现非空 tool_calls 需要远端执行�
 - **人审默认**：`tool_approval` 默认 `ask`；`off` 必须在 config 显式写出且文档标注"等同于给模型 shell 权限，建议容器/最小权限运行"（延续 architecture"无内置权限系统"声明）。
 - **进程管理失败面**：exec 失败（EOF/权限）、stdout 非法 JSON、超长行、无响应、子进程崩溃/僵死 → 全部折叠为 `is_error` Tool 结果或 server-down 状态，绝不使主循环崩溃；`waitpid` 回收在所有路径执行。
 - **副作用不可回滚**：回合失败仍不落盘消息，但已执行命令的系统效果保留（rm 不会被撤销）。历史区在失败行标注本回合已执行的工具清单，作为人工复核线索。
-- **资源上限**：轮数 `max_tool_rounds`、单工具输出 `tool_output_limit`、arguments 字节上限、单 server 一行缓存上限。防"模型自我循环烧 token"优先于灵活性。
+- **资源上限**：轮数 `max_tool_rounds`、单工具输出 `tool_output_limit`、arguments 字节上限、单 server 一行缓存上限。防"模型自我循环烧 token"优先于灵活性。〔**就地标注（2026-12-29）**：`max_tool_rounds` 默认已由本文提案时的 8 上调为 **128**，并新增 `-1` = 不限轮数语义（无收尾轮，上限退化为上下文窗口）；示例 JSON 中的 `8` 为当时原貌，现行取值见 [parameters.md §4.2](../parameters.md)。其余上限不变。〕
 - **审批不得永久阻塞 worker**（实现期补充，2026-11-04）：主线程 120 秒无按键自动按拒绝处理并产生 `[denied] approval timeout` 历史行；审批期间 Ctrl-C/Esc 立即拒绝+中断。
 - **日志**：新增事件 `mcp_start/mcp_tools/mcp_call/tool_exec/tool_approve`，字段仅 name/status/elapsed_ms/bytes/rounds；审批内容、命令文本、工具输出不入日志（Logger 既有红线，单测锁死）。
 
