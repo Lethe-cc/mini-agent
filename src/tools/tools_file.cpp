@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "mini_agent/diff.hpp"
+#include "mini_agent/image.hpp" // 026: binary_note (image hint for read_file)
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -32,6 +33,29 @@ bool get_string(const nlohmann::json& args, const char* key, std::string* out,
     }
     *out = it->get<std::string>();
     return true;
+}
+
+// 026: one-line model+user hint for a binary read_file/preview_file target.
+// Names the image route only when the bytes really sniff as an image, so the
+// generic "use run_bash" advice stays correct for other binaries.
+std::string binary_note(const std::filesystem::path& path, const std::string& content) {
+    const std::string media = sniff_image_media_type(content);
+    if (media.empty())
+        return "binary file (NUL found); use run_bash";
+    const std::string name = path.filename().string();
+    return "image file (" + media + ", " + format_byte_size(content.size()) +
+           "); this build sends images only as user attachments (ask the user to attach it, e.g."
+           " mini-agent ask --image " +
+           (name.empty() ? "PATH" : name) + " ...)";
+}
+
+// 026: the binary gate for text-returning file tools. NUL alone is not
+// enough: an image body can be NUL-free (a PNG signature is \x89PNG\r\n\x1a
+// \n), and dumping its raw bytes into the model context is exactly the
+// garbage the cap would mangle. So: NUL anywhere, or a recognized image
+// signature in the header, both refuse the read with a targeted hint.
+bool looks_binary(const std::string& content) {
+    return content.find('\0') != std::string::npos || !sniff_image_media_type(content).empty();
 }
 
 // Applies the edit_file replacement semantics to `old_text`: returns the
@@ -290,8 +314,8 @@ ToolResult FileRuntime::call(const ToolCall& call, const ShouldAbort& should_abo
         std::string content;
         if (!read_file_bytes(resolved, config_.read_limit_bytes, &content, &bad))
             return bad;
-        if (content.find('\0') != std::string::npos)
-            return ToolResult{path_raw + ": binary file (NUL found); use run_bash", true};
+        if (looks_binary(content))
+            return ToolResult{path_raw + ": " + binary_note(resolved, content), true};
         // Line-range slice with cat -n numbering.
         const auto lines = diff_split_lines(content);
         std::size_t from = 1;
@@ -337,8 +361,8 @@ ToolResult FileRuntime::call(const ToolCall& call, const ShouldAbort& should_abo
         std::string content;
         if (!read_file_bytes(resolved, config_.read_limit_bytes, &content, &bad))
             return bad;
-        if (content.find('\0') != std::string::npos)
-            return ToolResult{path_raw + ": binary file (NUL found); use run_bash", true};
+        if (looks_binary(content))
+            return ToolResult{path_raw + ": " + binary_note(resolved, content), true};
         if (content.empty())
             return ToolResult{"(empty file)", false};
         // The body is carried to the UI via result_preview(); the model

@@ -22,6 +22,7 @@
 #include "cli_common.hpp"
 #include "mini_agent/chat.hpp"
 #include "mini_agent/config.hpp"
+#include "mini_agent/image.hpp" // 026: --image attachments
 #include "mini_agent/log.hpp"
 #include "mini_agent/loop.hpp"
 #include "mini_agent/provider.hpp"
@@ -95,7 +96,20 @@ int cmd_ask(int argc, char** argv) {
         return kConfigError;
     }
     std::vector<std::string> positional;
+    std::vector<std::string> image_paths; // 026: --image PATH (repeatable)
     for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--image") == 0) {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --image needs a PATH\n";
+                return kConfigError;
+            }
+            image_paths.emplace_back(argv[++i]); // loaded after --cwd is known
+            continue;
+        }
+        if (std::strncmp(argv[i], "--image=", 8) == 0) {
+            image_paths.emplace_back(argv[i] + 8);
+            continue;
+        }
         if (std::strcmp(argv[i], "--tools") == 0 && i + 1 < argc) {
             tools_mode = argv[++i];
             continue;
@@ -162,9 +176,11 @@ int cmd_ask(int argc, char** argv) {
         } else {
             question = positional[0];
         }
+    } else if (positional.empty() && !image_paths.empty()) {
+        question.clear(); // image-only prompt: "look at this" with no text
     } else {
         std::cerr << "usage: mini-agent ask [--tools off|ask|allowlist|auto] [--cwd PATH] "
-                     "\"question\" | mini-agent ask - (stdin)\n";
+                     "[--image PATH]... \"question\" | mini-agent ask - (stdin)\n";
         return kConfigError;
     }
     // v5 CLI interrupt: TTY only (read question above may already have
@@ -182,6 +198,40 @@ int cmd_ask(int argc, char** argv) {
         logger.event(
             "config_migrate",
             {{"from", "1"}, {"to", "2"}, {"profiles", std::to_string(config.providers.size())}});
+    // 026 (design 026 §4): load + gate the attachments after --cwd is applied
+    // (the workspace bounds relative image paths) and before any network
+    // work, so a bad path fails with a file-level message, not an HTTP 400.
+    std::vector<mini_agent::ImageAttachment> images;
+    if (!image_paths.empty()) {
+        std::string image_error;
+        std::error_code ec;
+        const std::filesystem::path root =
+            config.workspace.empty()
+                ? std::filesystem::canonical(std::filesystem::current_path(), ec)
+                : std::filesystem::path(config.workspace);
+        if (ec || root.empty()) {
+            std::cerr << "error: cannot resolve the workspace for --image\n";
+            return kConfigError;
+        }
+        auto loaded =
+            mini_agent::load_image_attachments(root, image_paths, mini_agent::kMaxImagesPerTurn,
+                                               mini_agent::kMaxImageBytes, &image_error);
+        if (!loaded) {
+            std::cerr << "error: " << image_error << '\n';
+            return kConfigError;
+        }
+        images = std::move(*loaded);
+        std::size_t total_bytes = 0;
+        for (const auto& image : images) {
+            total_bytes += image.raw_bytes;
+            // stderr: stdout keeps the reply-only pipe contract (008 5.2).
+            std::cerr << mini_agent::image_summary_line(image.display_path, image.media_type,
+                                                        image.raw_bytes)
+                      << '\n';
+        }
+        logger.event("images", {{"attached", std::to_string(images.size())},
+                                {"bytes", std::to_string(total_bytes)}});
+    }
     mini_agent::Chat chat;
 
     // Tool wiring for --tools ask|auto (008 5.4). off (default) keeps the
@@ -303,11 +353,22 @@ int cmd_ask(int argc, char** argv) {
         // stdout pipe contract clean.
         bool budget_exhausted = false;
         turn_options.budget_exhausted_out = &budget_exhausted;
+        // 026: attachments ride the turn's User message; the loop prunes
+        // payloads at the commit boundary (design 026 §5).
+        turn_options.images = images;
+        turn_options.image_keep_turns = config.image_keep_turns;
+        std::size_t images_pruned = 0;
+        turn_options.images_pruned_out = &images_pruned;
         mini_agent::run_turn(
             chat, provider, question,
             [](std::string_view delta) { std::cout << delta << std::flush; }, cli_abort_requested,
             turn_options);
         std::cout << '\n';
+        if (images_pruned) {
+            std::cerr << "note: " << images_pruned
+                      << " earlier image payload(s) dropped from the stored "
+                         "history (image_keep_turns / session budget)\n";
+        }
         if (budget_exhausted)
             std::cerr << "note: tool round limit reached ("
                       << config.max_tool_rounds

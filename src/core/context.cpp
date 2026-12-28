@@ -4,6 +4,7 @@
 // no terminal state; unit-tested via agent_test.
 #include "mini_agent/context.hpp"
 
+#include "mini_agent/image.hpp" // 026: kImageTokenEstimate
 #include "mini_agent/provider.hpp"
 
 #include <algorithm>
@@ -19,6 +20,11 @@ long long estimate_message(const Message& message) {
     long long tokens = estimate_context_tokens(message.content);
     for (const auto& call : message.tool_calls)
         tokens += estimate_context_tokens(call.name) + estimate_context_tokens(call.arguments_json);
+    // 026: image payloads are billed by the gateway as vision tokens, which
+    // the character estimator cannot see (content holds only a marker line).
+    // One conservative constant per image (pi's 4800 chars ~= this), coarse
+    // by design -- every display of an estimated reading carries `~`.
+    tokens += static_cast<long long>(message.images.size()) * kImageTokenEstimate;
     return tokens;
 }
 

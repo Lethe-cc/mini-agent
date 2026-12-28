@@ -88,6 +88,10 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
     std::size_t cursor = 0; // caret byte offset in composer (codepoint boundary)
     std::string last_user;
     std::vector<std::string> pending; // Pi-style Enter queue (5.6 v1.x #1)
+    // 026 (design 026 §4): images staged by /image, sent with the NEXT turn
+    // and cleared by it (also cleared on a session switch). Payloads live in
+    // memory only until run_turn commits them into the history.
+    std::vector<mini_agent::ImageAttachment> pending_images;
     // Single-line ↑/↓ history (2026-11-01 arrow-key request): hist_pos ==
     // history.size() means the draft slot (what the user is typing now).
     // Seeded from the restored session so --session resumes recall too.
@@ -467,12 +471,26 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                        {"decision", answer == 1 ? "allow" : (answer == 3 ? "session" : "deny")}});
     };
 
+    // 026: start_turn consumes `pending_images` itself (staged by /image),
+    // so every existing call site -- Enter, both pending-queue drains -- sends
+    // attachments without knowing about them.
     auto start_turn = [&](const std::string& text) {
         close_preview_pane(); // 018: streaming needs the live region
         if (worker.joinable())
             worker.join();
+        std::vector<mini_agent::ImageAttachment> images;
+        images.swap(pending_images); // staging belongs to the send that used it
         config_snapshot = config; // refresh after join, before worker start
         last_user = text;
+        // 026: the transcript echo shows what was attached (paths only --
+        // the payload never reaches the screen), matching the marker lines
+        // run_turn mirrors into the stored message text.
+        for (const auto& image : images) {
+            if (!last_user.empty())
+                last_user.push_back('\n');
+            last_user += mini_agent::image_summary_line(image.display_path, image.media_type,
+                                                        image.raw_bytes);
+        }
         bridge.reset_turn();
         abort_requested = false;
         turn_done = false;
@@ -496,8 +514,9 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
         // 014: retry events log through the CURRENT logger. The worker
         // parks them in the bridge (data, not a logger pointer): /log may
         // reassign `logger` mid-turn, and only the main thread touches it.
-        worker = std::thread([&, turn_config, user_msg = std::move(user)]() mutable {
-            run_turn_worker(S, turn_config, session.chat, user_msg.content);
+        worker = std::thread([&, turn_config, user_msg = std::move(user),
+                              turn_images = std::move(images)]() mutable {
+            run_turn_worker(S, turn_config, session.chat, user_msg.content, std::move(turn_images));
         });
     };
 
@@ -816,6 +835,7 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
         decltype(composer)& composer;
         decltype(cursor)& cursor;
         decltype(last_user)& last_user;
+        decltype(pending_images)& pending_images;
         decltype(pending)& pending;
         decltype(history)& history;
         decltype(hist_pos)& hist_pos;
@@ -909,7 +929,109 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
         decltype(approval_policy)& approval_policy;
         decltype(worker)& worker;
         decltype(exiting)& exiting;
-    } slash_ctx{screen, config, session, store, options, cols_now, composer, cursor, last_user, pending, history, hist_pos, history_draft, make_logger, logger, active_session_id, temp_mode, secret_input, secret_field, models_running, models_done, models_result, models_worker, model_menu_open, model_choices, model_choice_targets, models_fingerprint, models_start, model_caps, reasoning_menu_open, reasoning_choices, tab_state, probe_running, probe_done, probe_result, probe_worker, compact_running, compact_done, compact_result, compact_worker, auth, auth_probes, session_ids, session_ids_stale, refresh_session_ids, streaming, last_prompt_chars, pressure_hint_consumed, status_reasoning_seen, provider_name_list, caps_for_model, effective_window, context_reading, maybe_pressure_hint, reset_usage_readings, switch_active_profile, turn_start, last_ctrl_c, show_sysinfo, show_sidebar, sidebar_running, sidebar_stale, sidebar_focus, sidebar_sel, sidebar_result, sidebar_done, sidebar_browse, sidebar_worker, preview_pane, set_preview_mouse, close_preview_pane, approval_expanded, tools_active, panel_tool_rows, drain_tool_events, approval_pending, answer_approval, start_turn, save_and_report, start_sidebar, enter_sidebar_dir, start_models_fetch, maybe_autofetch_models, open_preview_pane, enter_shell, ensure_default_profile, active_profile_for_edit, select_model, bridge, abort_requested, turn_done, result, reasoning_live, approval_abort, session_allowed_tools, session_allowed_mutex, config_snapshot, max_tool_rounds, tool_registry, approval_policy, worker, exiting};
+    } slash_ctx{screen,
+                config,
+                session,
+                store,
+                options,
+                cols_now,
+                composer,
+                cursor,
+                last_user,
+                pending_images,
+                pending,
+                history,
+                hist_pos,
+                history_draft,
+                make_logger,
+                logger,
+                active_session_id,
+                temp_mode,
+                secret_input,
+                secret_field,
+                models_running,
+                models_done,
+                models_result,
+                models_worker,
+                model_menu_open,
+                model_choices,
+                model_choice_targets,
+                models_fingerprint,
+                models_start,
+                model_caps,
+                reasoning_menu_open,
+                reasoning_choices,
+                tab_state,
+                probe_running,
+                probe_done,
+                probe_result,
+                probe_worker,
+                compact_running,
+                compact_done,
+                compact_result,
+                compact_worker,
+                auth,
+                auth_probes,
+                session_ids,
+                session_ids_stale,
+                refresh_session_ids,
+                streaming,
+                last_prompt_chars,
+                pressure_hint_consumed,
+                status_reasoning_seen,
+                provider_name_list,
+                caps_for_model,
+                effective_window,
+                context_reading,
+                maybe_pressure_hint,
+                reset_usage_readings,
+                switch_active_profile,
+                turn_start,
+                last_ctrl_c,
+                show_sysinfo,
+                show_sidebar,
+                sidebar_running,
+                sidebar_stale,
+                sidebar_focus,
+                sidebar_sel,
+                sidebar_result,
+                sidebar_done,
+                sidebar_browse,
+                sidebar_worker,
+                preview_pane,
+                set_preview_mouse,
+                close_preview_pane,
+                approval_expanded,
+                tools_active,
+                panel_tool_rows,
+                drain_tool_events,
+                approval_pending,
+                answer_approval,
+                start_turn,
+                save_and_report,
+                start_sidebar,
+                enter_sidebar_dir,
+                start_models_fetch,
+                maybe_autofetch_models,
+                open_preview_pane,
+                enter_shell,
+                ensure_default_profile,
+                active_profile_for_edit,
+                select_model,
+                bridge,
+                abort_requested,
+                turn_done,
+                result,
+                reasoning_live,
+                approval_abort,
+                session_allowed_tools,
+                session_allowed_mutex,
+                config_snapshot,
+                max_tool_rounds,
+                tool_registry,
+                approval_policy,
+                worker,
+                exiting};
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
@@ -1202,7 +1324,8 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                                        {"elapsed_ms", std::to_string(elapsed_ms)},
                                        {"chars_in", std::to_string(last_prompt_chars)},
                                        {"chars_out", std::to_string(result.reply.size())},
-                                       {"budget", result.budget_exhausted ? "exhausted" : "ok"}});
+                                       {"budget", result.budget_exhausted ? "exhausted" : "ok"},
+                                       {"images_dropped", std::to_string(result.images_pruned)}});
                 screen.clear_live();
                 screen.commit("You: " + last_user);
                 // 2026-12-23 fix: a budget-stopped turn often has an EMPTY
@@ -1229,6 +1352,15 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                                            std::to_string(config.max_tool_rounds) +
                                            " rounds) · send another message to keep going · " +
                                            "raise max_tool_rounds in config.json"));
+                }
+                // 026: the model saw every image this turn; say so when an
+                // older payload left the stored history (never silently).
+                if (result.images_pruned) {
+                    screen.commit(tint(colors_enabled(), "2",
+                                       "[hint] " + std::to_string(result.images_pruned) +
+                                           " earlier image(s) dropped from history"
+                                           " (image_keep_turns=" +
+                                           std::to_string(config.image_keep_turns) + ")"));
                 }
                 std::string err;
                 if (temp_mode) {

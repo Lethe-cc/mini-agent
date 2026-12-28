@@ -2,6 +2,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "mini_agent/image.hpp" // 026: base64_decode (payload validation on load)
+
 namespace mini_agent {
 
 std::string_view role_to_string(Role role) noexcept {
@@ -35,9 +37,14 @@ bool operator==(const ToolCall& lhs, const ToolCall& rhs) noexcept {
     return lhs.id == rhs.id && lhs.name == rhs.name && lhs.arguments_json == rhs.arguments_json;
 }
 
+bool operator==(const ImagePart& lhs, const ImagePart& rhs) noexcept {
+    return lhs.media_type == rhs.media_type && lhs.data_b64 == rhs.data_b64;
+}
+
 bool operator==(const Message& lhs, const Message& rhs) noexcept {
     return lhs.role == rhs.role && lhs.content == rhs.content &&
-           lhs.tool_call_id == rhs.tool_call_id && lhs.tool_calls == rhs.tool_calls;
+           lhs.tool_call_id == rhs.tool_call_id && lhs.tool_calls == rhs.tool_calls &&
+           lhs.images == rhs.images;
 }
 
 void Chat::add(Message message) {
@@ -79,6 +86,17 @@ std::string chat_to_json(const Chat& chat) {
             for (const auto& call : message.tool_calls) {
                 entry["tool_calls"].push_back(
                     {{"id", call.id}, {"name", call.name}, {"arguments", call.arguments_json}});
+            }
+        }
+        // 026 (design 026 §4): images ride as a NEUTRAL side field, same
+        // rule as tool_calls (008 5.2): storage stays vendor-neutral and
+        // `content` stays a string, so the Provider owns the wire mapping
+        // and every text-only message serializes byte-identically.
+        if (!message.images.empty()) {
+            entry["images"] = nlohmann::json::array();
+            for (const auto& part : message.images) {
+                entry["images"].push_back(
+                    {{"media_type", part.media_type}, {"data", part.data_b64}});
             }
         }
         arr.push_back(std::move(entry));
@@ -172,6 +190,50 @@ std::optional<Chat> chat_from_json(std::string_view text, std::string* error) {
                     return std::nullopt;
                 }
                 message.tool_calls.push_back(std::move(call));
+            }
+        }
+        // images (026): fail-closed on any malformed entry, same discipline
+        // as tool_calls. An empty array parses as "no images" and the field
+        // is dropped (omit-while-empty rule).
+        if (auto images_it = entry.find("images"); images_it != entry.end()) {
+            if (!images_it->is_array()) {
+                if (error)
+                    *error = "message #" + std::to_string(index) + " images is not an array";
+                return std::nullopt;
+            }
+            std::size_t image_index = 0;
+            for (const auto& image_node : *images_it) {
+                ++image_index;
+                const std::string where =
+                    "message #" + std::to_string(index) + " image #" + std::to_string(image_index);
+                if (!image_node.is_object()) {
+                    if (error)
+                        *error = where + " is not an object";
+                    return std::nullopt;
+                }
+                ImagePart part;
+                auto str_field = [&](const char* key, std::string* out) -> bool {
+                    auto it = image_node.find(key);
+                    if (it == image_node.end() || !it->is_string() ||
+                        it->get<std::string>().empty()) {
+                        if (error)
+                            *error = where + " missing string '" + key + "'";
+                        return false;
+                    }
+                    *out = it->get<std::string>();
+                    return true;
+                };
+                if (!str_field("media_type", &part.media_type) ||
+                    !str_field("data", &part.data_b64))
+                    return std::nullopt;
+                // Payload must be valid base64 (a hand-edited or truncated
+                // file fails here instead of reaching the gateway).
+                if (!base64_decode(part.data_b64)) {
+                    if (error)
+                        *error = where + " data is not valid base64";
+                    return std::nullopt;
+                }
+                message.images.push_back(std::move(part));
             }
         }
         chat.add(std::move(message));

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "mini_agent/chat.hpp"
+#include "mini_agent/image.hpp" // 026: TurnOptions::images (ImageAttachment), prune_images
 #include "mini_agent/provider.hpp"
 #include "mini_agent/tools.hpp"
 
@@ -51,6 +52,27 @@ struct TurnOptions {
     // can never execute, and storing them would leave orphan calls that
     // strict gateways reject on replay). Success-only, same commit boundary.
     bool* budget_exhausted_out = nullptr;
+    // 026 (design 026 §4): images attached to THIS turn's user message,
+    // already loaded + validated (media_type sniffed, base64 encoded). The
+    // loop appends them to the User message and mirrors a marker line into
+    // its text body, so the transcript / /context / /compact keep working.
+    std::vector<ImageAttachment> images;
+    // 026: how many recent User turns keep image payloads once the turn is
+    // committed (default 3, matching AppConfig; the current turn's rounds all
+    // see the image because it rides the same staging copy). Older payloads
+    // are pruned at the commit boundary, so the live history -- and therefore
+    // every later request and the session file -- stays bounded without a
+    // second request-side rule set. 0 = keep none (payloads never persist
+    // past the turn that sent them).
+    std::size_t image_keep_turns = 3;
+    // 026: total base64 payload budget for the stored history (oldest
+    // images dropped first, each replaced by a marker line). Sits under
+    // SessionStore::kMaxFileBytes so an image session never becomes
+    // unloadable; 0 = use kMaxImageSessionBytes.
+    std::size_t image_session_bytes = 0;
+    // 026: optional out-count of image payloads pruned at commit (metadata
+    // for the UI note; untouched when the turn failed).
+    std::size_t* images_pruned_out = nullptr;
 };
 
 // Runs one user turn, possibly several provider round-trips when the model

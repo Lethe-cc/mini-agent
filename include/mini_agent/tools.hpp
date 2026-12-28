@@ -30,6 +30,11 @@ struct ToolResult {
     std::string text; // model-visible: UNTRUSTED, length-capped by callers
     bool is_error = false;
     long long elapsed_ms = 0; // measured by the loop around execute_one (UI)
+    // 026 note: tools do NOT return images in this build. A Tool-role
+    // message must carry a string content on the OpenAI wire; sending an
+    // image through that channel needs the array-content shape, which is an
+    // unverified fact per gateway (008 section 9 R2 discipline). Images are
+    // user-attached only (026 section 6).
 };
 
 // One tool source. Implementations must not throw for ordinary tool

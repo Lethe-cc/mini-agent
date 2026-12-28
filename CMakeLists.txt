@@ -74,6 +74,7 @@ string(TIMESTAMP MINI_AGENT_BUILD_TIME "%Y-%m-%dT%H:%M:%SZ" UTC)
 
 add_library(agent_core STATIC
     src/core/chat.cpp
+    src/core/image.cpp
     src/core/context.cpp
     src/core/config.cpp
     src/core/loop.cpp

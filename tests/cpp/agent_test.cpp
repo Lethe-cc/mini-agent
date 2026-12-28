@@ -10,6 +10,8 @@
 #include <thread>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -18,6 +20,7 @@
 #include "mini_agent/context.hpp"
 #include "mini_agent/diff.hpp"
 #include "mini_agent/highlight.hpp"
+#include "mini_agent/image.hpp"
 #include "mini_agent/log.hpp"
 #include "mini_agent/loop.hpp"
 #include "mini_agent/mcp.hpp"
@@ -1563,7 +1566,8 @@ void test_max_tool_rounds() {
     check(hard_flag, "budget_exhausted set when the closing round still wanted tools");
     bool orphan = false;
     for (const auto& m : hard_budget.messages())
-        orphan = orphan || m.role == Role::Assistant && !m.tool_calls.empty() && m.content.empty();
+        orphan =
+            orphan || (m.role == Role::Assistant && !m.tool_calls.empty() && m.content.empty());
     check(!orphan, "stripped closing calls never enter the stored history");
     // the final stored assistant message must exist with no tool_calls
     bool last_ok = false;
@@ -3475,6 +3479,524 @@ void test_context_017() {
 }
 
 // 018 (design 018 §4.1): preview pane geometry pure helpers.
+// 026 (image input): pure helpers, neutral storage, wire mapping, session
+// schema 3, loop attachments + commit-boundary pruning, and the file-tool
+// hint that names the image instead of "use run_bash".
+namespace {
+
+// Minimal payloads: sniff_image_media_type reads magic bytes only, so a
+// header plus filler is a faithful test double.
+std::string png_bytes(std::size_t filler) {
+    std::string out = "\x89PNG\r\n\x1a\n";
+    out.append(filler, 'p');
+    return out;
+}
+std::string jpeg_bytes() {
+    std::string out = "\xFF\xD8\xFF\xE0";
+    out.append(32, 'j');
+    return out;
+}
+// Built from chars, not a literal: a "\x00" inside a literal truncates the
+// implicit strlen when the argument converts to string_view.
+std::string webp_bytes() {
+    std::string out;
+    out.push_back('R');
+    out.push_back('I');
+    out.push_back('F');
+    out.push_back('F');
+    out.append(std::string("\x24\x00\x00\x00", 4));
+    out += "WEBPVP8 ";
+    out.append(16, 'w');
+    return out;
+}
+
+mini_agent::ImagePart make_part(const std::string& payload,
+                                const std::string& media = "image/png") {
+    mini_agent::ImagePart part;
+    part.media_type = media;
+    part.data_b64 = mini_agent::base64_encode(payload);
+    return part;
+}
+
+// Fake provider that records how many image parts each request carried.
+class ImageRecordingProvider final : public mini_agent::Provider {
+  public:
+    std::string complete(const mini_agent::Chat&, const std::function<void(std::string_view)>&,
+                         const mini_agent::ShouldAbort&) override {
+        return "unused";
+    }
+    mini_agent::CompletionResult
+    complete_chat(const mini_agent::Chat& chat, const std::string&,
+                  const std::function<void(std::string_view)>& on_delta,
+                  const mini_agent::ShouldAbort&) override {
+        std::size_t images = 0;
+        for (const auto& message : chat.messages())
+            images += message.images.size();
+        seen_images_.push_back(images);
+        mini_agent::CompletionResult result;
+        result.text = "seen";
+        on_delta(result.text);
+        return result;
+    }
+    std::vector<std::size_t> seen_images_;
+};
+
+} // namespace
+
+void test_image_input() {
+    using namespace mini_agent;
+
+    // ---- base64 round trip + fail-closed decode
+    check(base64_encode("").empty(), "base64: empty in, empty out");
+    check(base64_encode("f") == "Zg==", "base64: 1 byte pads twice");
+    check(base64_encode("fo") == "Zm8=", "base64: 2 bytes pads once");
+    check(base64_encode("foo") == "Zm9v", "base64: 3 bytes unpadded");
+    check(base64_encode(std::string("\x00\xFF\x80", 3)) == "AP+A", "base64: high bytes");
+    check(base64_decode(base64_encode(png_bytes(100))).value_or("") == png_bytes(100),
+          "base64: round trip preserves bytes");
+    check(base64_decode("Zg==").value_or("?") == "f", "base64: decode pads");
+    check(base64_decode("").has_value() && base64_decode("").value().empty(),
+          "base64: empty decodes to empty");
+    check(!base64_decode("Zg=").has_value(), "base64: wrong length rejected");
+    check(!base64_decode("Zg?*").has_value(), "base64: invalid character rejected");
+    check(!base64_decode("Z=gv").has_value(), "base64: padding not trailing rejected");
+    check(!base64_decode("=Zgv").has_value(), "base64: leading padding rejected");
+    check(!base64_decode("Z=gvgvA=").has_value(), "base64: padding in a middle group rejected");
+    check(!base64_decode("A=AA").has_value(), "base64: pad before data rejected");
+    check(base64_decode("AAA=").has_value(), "base64: single pad accepted");
+
+    // ---- format sniffing (content, never the file name)
+    check(sniff_image_media_type(png_bytes(8)) == "image/png", "sniff: png");
+    check(sniff_image_media_type(jpeg_bytes()) == "image/jpeg", "sniff: jpeg");
+    check(sniff_image_media_type(webp_bytes()) == "image/webp", "sniff: webp");
+    check(sniff_image_media_type("GIF89a....") == "image/gif", "sniff: gif89");
+    check(sniff_image_media_type("GIF87a....") == "image/gif", "sniff: gif87");
+    check(sniff_image_media_type("<svg xmlns=x/>").empty(), "sniff: svg rejected");
+    check(sniff_image_media_type("plain text here").empty(), "sniff: text rejected");
+    check(sniff_image_media_type("").empty(), "sniff: empty rejected");
+    check(sniff_image_media_type(std::string("\x89PNG\r\n\x1a", 7)).empty(),
+          "sniff: truncated png signature rejected");
+
+    // ---- attachment loading: workspace boundary + gates
+    const auto tag = generate_session_id();
+    const auto root = std::filesystem::temp_directory_path() / ("mini_agent_img_" + tag);
+    const auto outside = std::filesystem::temp_directory_path() / ("mini_agent_img_out_" + tag);
+    std::error_code ec;
+    std::filesystem::create_directories(root / "shots", ec);
+    std::filesystem::create_directories(outside, ec);
+    auto write_bytes = [](const std::filesystem::path& path, const std::string& bytes) {
+        std::ofstream stream(path, std::ios::binary);
+        stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    };
+    write_bytes(root / "shot.png", png_bytes(64));
+    write_bytes(root / "shots" / "deep.png", png_bytes(8));
+    write_bytes(root / "photo.jpg", jpeg_bytes());
+    write_bytes(root / "notes.txt", "just text");
+    write_bytes(outside / "elsewhere.png", png_bytes(16));
+
+    std::string error;
+    auto attachment = load_image_attachment(root, "shot.png", 0, &error);
+    check(attachment.has_value(), (std::string("attach: relative loads: ") + error).c_str());
+    if (attachment) {
+        check(attachment->media_type == "image/png", "attach: media type sniffed");
+        check(attachment->raw_bytes == png_bytes(64).size(), "attach: raw size recorded");
+        check(attachment->display_path == "shot.png", "attach: display path relative");
+        check(base64_decode(attachment->data_b64).value_or("") == png_bytes(64),
+              "attach: payload is the file bytes");
+    }
+    check(load_image_attachment(root, "photo.jpg", 0, &error).has_value(), "attach: jpeg loads");
+    check(load_image_attachment(root, "shots/deep.png", 0, &error).has_value(),
+          "attach: nested path loads");
+    check(!load_image_attachment(root, "notes.txt", 0, &error).has_value(),
+          "attach: non-image rejected");
+    check(error.find("not a supported image") != std::string::npos,
+          "attach: rejection names the reason");
+    check(!load_image_attachment(root, "missing.png", 0, &error).has_value(),
+          "attach: missing file rejected");
+    check(!load_image_attachment(root, "shot.png", 8, &error).has_value(),
+          "attach: per-image cap enforced");
+    check(error.find("too large") != std::string::npos, "attach: size rejection names the cap");
+    check(!load_image_attachment(root, "../mini_agent_img_out_" + tag + "/elsewhere.png", 0, &error)
+               .has_value(),
+          "attach: parent traversal rejected");
+    check(!load_image_attachment(root, (outside / "elsewhere.png").string(), 0, &error).has_value(),
+          "attach: absolute path outside workspace rejected");
+    check(!load_image_attachment(root, "", 0, &error).has_value(), "attach: empty path rejected");
+    check(!load_image_attachment(root, "shots", 0, &error).has_value(),
+          "attach: a directory is not an image");
+
+    // Batch gate: all-or-nothing (a partial attach would mislead the user).
+    auto batch = load_image_attachments(root, {"shot.png", "photo.jpg"}, 4, kMaxImageBytes, &error);
+    check(batch.has_value() && batch->size() == 2, "batch: two images load");
+    auto bad_batch =
+        load_image_attachments(root, {"shot.png", "notes.txt"}, 4, kMaxImageBytes, &error);
+    check(!bad_batch.has_value(), "batch: one bad path rejects the whole group");
+    check(error.find("notes.txt") != std::string::npos, "batch: error names the offender");
+    check(!load_image_attachments(root,
+                                  {"shot.png", "shot.png", "shot.png", "shot.png", "shot.png"}, 4,
+                                  kMaxImageBytes, &error)
+               .has_value(),
+          "batch: per-turn count gate");
+    check(load_image_attachments(root, {}, 4, kMaxImageBytes, &error).has_value(),
+          "batch: empty list is not an error");
+
+    // ---- data URL + summary line (the payload never reaches a display)
+    const auto small_part = make_part("abc");
+    check(image_data_url(small_part) == "data:image/png;base64,YWJj", "data url: openai form");
+    const std::string summary = image_summary_line("shots/shot.png", "image/png", 2048);
+    check(summary.rfind("[image] ", 0) == 0 && summary.find("shot.png") != std::string::npos &&
+              summary.find("png") != std::string::npos &&
+              summary.find("2 KiB") != std::string::npos,
+          "summary: path/format/size on one line");
+    check(image_summary_line(make_part(png_bytes(2000))).find("iVBOR") == std::string::npos,
+          "summary: payload never leaks");
+    check(format_byte_size(999) == "999 B" && format_byte_size(2048) == "2 KiB" &&
+              format_byte_size(5u * 1024u * 1024u) == "5 MiB",
+          "format_byte_size: ladder");
+
+    // ---- serialization: text-only shape stays byte-identical
+    Chat plain;
+    plain.add(Message{Role::User, "hi", std::nullopt, {}});
+    check(chat_to_json(plain).find("images") == std::string::npos,
+          "serialize: no images field for text-only");
+    check(chat_to_json(plain) == R"([{"content":"hi","role":"user"}])",
+          "serialize: text-only shape unchanged");
+
+    Chat imaged;
+    Message imaged_user;
+    imaged_user.role = Role::User;
+    imaged_user.content = "what is in this?";
+    imaged_user.images.push_back(make_part(png_bytes(12)));
+    imaged.add(std::move(imaged_user));
+    const std::string stored = chat_to_json(imaged);
+    check(stored.find("\"images\"") != std::string::npos &&
+              stored.find("image/png") != std::string::npos &&
+              stored.find("\"content\":\"what is in this?\"") != std::string::npos,
+          "serialize: neutral images field, content stays a string");
+    std::string parse_error;
+    auto back = chat_from_json(stored, &parse_error);
+    check(back.has_value(), (std::string("serialize: image history reloads: ") + error).c_str());
+    if (back) {
+        check(back->messages()[0].images.size() == 1, "serialize: image part survives");
+        check(back->messages()[0] == imaged.messages()[0], "serialize: equality covers images");
+        check(chat_to_json(*back) == stored, "serialize: round trip stable");
+    }
+    check(!chat_from_json(R"([{"role":"user","content":"x","images":"nope"}])", &parse_error)
+               .has_value(),
+          "serialize: images non-array rejected");
+    check(
+        !chat_from_json(R"([{"role":"user","content":"x","images":[{"media_type":"image/png"}]}])",
+                        &parse_error)
+             .has_value(),
+        "serialize: image missing data rejected");
+    check(!chat_from_json(
+               R"([{"role":"user","content":"x","images":[{"media_type":"","data":"YQ=="}]}])",
+               &parse_error)
+               .has_value(),
+          "serialize: empty media_type rejected");
+    check(
+        !chat_from_json(
+             R"([{"role":"user","content":"x","images":[{"media_type":"image/png","data":"!!"}]}])",
+             &parse_error)
+             .has_value(),
+        "serialize: non-base64 payload rejected fail-closed");
+    auto empty_images =
+        chat_from_json(R"([{"role":"user","content":"x","images":[]}])", &parse_error);
+    check(empty_images.has_value() && empty_images->messages()[0].images.empty(),
+          "serialize: empty images array tolerated (omit-while-empty)");
+
+    // ---- session schema: images bump to 3, newer versions refuse
+    SessionMeta meta;
+    meta.id = "img1";
+    const std::string json3 = session_to_json(meta, imaged);
+    check(json3.find("\"schema_version\": 3") != std::string::npos ||
+              json3.find("\"schema_version\":3") != std::string::npos,
+          "schema: image data bumps to 3");
+    auto loaded3 = session_from_json(json3, &parse_error);
+    check(loaded3.has_value() && loaded3->chat.messages()[0].images.size() == 1,
+          "schema: v3 file loads in this build");
+    check(
+        !session_from_json(R"({"meta":{"schema_version":4,"id":"x"},"messages":[]})", &parse_error)
+             .has_value(),
+        "schema: v4 refused with an upgrade hint");
+    check(parse_error.find("newer than this build supports") != std::string::npos,
+          "schema: refusal names the reason");
+    // Tool data + images coexist: both bump, the max wins.
+    Chat both;
+    Message assistant;
+    assistant.role = Role::Assistant;
+    assistant.content = "running";
+    assistant.tool_calls.push_back(ToolCall{"c1", "run_bash", "{}"});
+    both.add(std::move(assistant));
+    both.add(Message{Role::Tool, "done", "c1", {}});
+    Message second_user;
+    second_user.role = Role::User;
+    second_user.content = "look";
+    second_user.images.push_back(make_part("z"));
+    both.add(std::move(second_user));
+    auto both_back = session_from_json(session_to_json(meta, both), &parse_error);
+    check(both_back.has_value() && both_back->meta.schema_version == 3 &&
+              both_back->chat.messages()[0].tool_calls.size() == 1 &&
+              both_back->chat.messages()[2].images.size() == 1,
+          "schema: tool + image data coexist at v3");
+
+    // ---- markdown export carries the marker, never the payload
+    Session export_session;
+    export_session.meta.id = "exp1";
+    Message export_user;
+    export_user.role = Role::User;
+    export_user.content = "describe this";
+    export_user.images.push_back(make_part(png_bytes(400)));
+    export_session.chat.add(std::move(export_user));
+    const std::string markdown = session_to_markdown(export_session);
+    check(markdown.find("## User") != std::string::npos &&
+              markdown.find("describe this") != std::string::npos,
+          "export: text body kept");
+    check(markdown.find("iVBOR") == std::string::npos, "export: payload never written");
+
+    // ---- request body: OpenAI multimodal mapping
+    const std::string body = preview_chat_request_body(imaged, "m", "");
+    check(body.find("\"image_url\"") != std::string::npos &&
+              body.find("data:image/png;base64,") != std::string::npos &&
+              body.find("\"type\":\"text\"") != std::string::npos,
+          "wire: content becomes a text + image_url parts array");
+    check(body.find("\"images\"") == std::string::npos, "wire: neutral field not leaked");
+    const std::string text_body = preview_chat_request_body(plain, "m", "");
+    check(text_body.find("image_url") == std::string::npos &&
+              text_body.find("\"content\":\"hi\"") != std::string::npos,
+          "wire: text-only request unchanged (regression hook)");
+    const auto wire = nlohmann::json::parse(body);
+    const auto& wire_content = wire["messages"][0]["content"];
+    check(wire_content.is_array() && wire_content[0]["type"] == "text" &&
+              wire_content[0]["text"] == "what is in this?" &&
+              wire_content[1]["type"] == "image_url" &&
+              wire_content[1]["image_url"]["url"].get<std::string>().rfind("data:image/png;base64,",
+                                                                           0) == 0,
+          "wire: text first, then the image (part order)");
+
+    // ---- attach_images mirrors a marker line into the text body
+    ImageAttachment staged;
+    staged.media_type = "image/png";
+    staged.data_b64 = base64_encode(png_bytes(100));
+    staged.raw_bytes = png_bytes(100).size();
+    staged.display_path = "shot.png";
+    Message target;
+    target.role = Role::User;
+    target.content = "question";
+    attach_images(&target, {staged});
+    check(target.content.find("question") == 0 &&
+              target.content.find("[image] shot.png") != std::string::npos,
+          "attach: marker line mirrored into the text body");
+    check(target.images.size() == 1 && target.has_image_data(), "attach: part recorded");
+    Message image_only;
+    image_only.role = Role::User;
+    attach_images(&image_only, {staged});
+    check(image_only.content.rfind("[image]", 0) == 0,
+          "attach: image-only body has no leading newline");
+    Message untouched;
+    untouched.role = Role::User;
+    attach_images(&untouched, {});
+    check(untouched.images.empty() && untouched.content.empty(), "attach: empty list is a no-op");
+
+    // ---- loop: the provider sees the image; pruning runs at the commit edge
+    {
+        Chat chat;
+        ImageRecordingProvider provider;
+        TurnOptions options;
+        options.images = {staged};
+        std::size_t pruned = 99;
+        options.images_pruned_out = &pruned;
+        check(run_turn(
+                  chat, provider, "what is this?", [](std::string_view) {}, [] { return false; },
+                  options) == "seen",
+              "loop: turn completed");
+        check(!provider.seen_images_.empty() && provider.seen_images_[0] == 1,
+              "loop: the outgoing request carried the image");
+        check(pruned == 0, "loop: default window prunes nothing");
+        bool stored_image = false;
+        for (const auto& message : chat.messages())
+            stored_image = stored_image || !message.images.empty();
+        check(stored_image, "loop: image stays in history for the current turn");
+        check(chat.messages()[0].role == Role::User &&
+                  chat.messages()[0].content.find("[image] shot.png") != std::string::npos,
+              "loop: stored user text names the attachment");
+    }
+    {
+        // keep_turns = 0: the payload never outlives the turn that sent it.
+        Chat chat;
+        ImageRecordingProvider provider;
+        TurnOptions options;
+        options.images = {staged};
+        options.image_keep_turns = 0;
+        std::size_t pruned = 0;
+        options.images_pruned_out = &pruned;
+        run_turn(chat, provider, "look", [](std::string_view) {}, [] { return false; }, options);
+        check(pruned == 1, "loop: keep_turns=0 prunes at commit");
+        bool any_images = false;
+        for (const auto& message : chat.messages())
+            any_images = any_images || !message.images.empty();
+        check(!any_images, "loop: stored history keeps no payload");
+        check(chat.messages()[0].content.find("dropped from context") != std::string::npos,
+              "loop: the drop is announced, never silent");
+        check(!provider.seen_images_.empty() && provider.seen_images_[0] == 1,
+              "loop: the model still saw the image this turn");
+    }
+    {
+        // The second turn prunes the FIRST turn's payload, keeps its own.
+        Chat chat;
+        ImageRecordingProvider first;
+        TurnOptions options;
+        options.images = {staged};
+        run_turn(chat, first, "first", [](std::string_view) {}, [] { return false; }, options);
+        options.image_keep_turns = 1; // pin the window this case exercises
+        ImageRecordingProvider second;
+        TurnOptions more;
+        more.images = {staged};
+        more.image_keep_turns = 1;
+        std::size_t pruned = 0;
+        more.images_pruned_out = &pruned;
+        run_turn(chat, second, "second", [](std::string_view) {}, [] { return false; }, more);
+        // One-turn image memory: with keep_turns=1 the first turn's payload is
+        // still live when the second turn runs, so that request legitimately
+        // carries BOTH (the model may still be talking about the earlier one).
+        check(!second.seen_images_.empty() && second.seen_images_[0] == 2,
+              "loop: the in-window image rides along with the new one");
+        // ...and the commit then retires it: only the newest turn keeps bytes.
+        check(pruned == 1, "loop: the older turn's image is dropped at commit");
+        std::size_t stored = 0;
+        for (const auto& message : chat.messages())
+            stored += message.images.size();
+        check(stored == 1, "loop: exactly one payload survives in history");
+        check(chat.messages()[0].images.empty() &&
+                  chat.messages()[0].content.find("dropped from context") != std::string::npos,
+              "loop: older turn emptied, marked, text intact");
+        // A third turn sees only the second turn's image (window slides).
+        ImageRecordingProvider third;
+        TurnOptions latest;
+        latest.image_keep_turns = 1;
+        run_turn(chat, third, "third", [](std::string_view) {}, [] { return false; }, latest);
+        check(!third.seen_images_.empty() && third.seen_images_[0] == 1,
+              "loop: the window slides -- one live image, not two");
+    }
+
+    // ---- prune_images: turn window first, then oldest-first byte budget
+    {
+        std::vector<Message> messages;
+        Message u1;
+        u1.role = Role::User;
+        u1.content = "u1";
+        u1.images.push_back(make_part("AAAA")); // 8 base64 chars
+        messages.push_back(std::move(u1));
+        messages.push_back(Message{Role::Assistant, "a1", std::nullopt, {}});
+        Message u2;
+        u2.role = Role::User;
+        u2.content = "u2";
+        u2.images.push_back(make_part(std::string(12, 'B'))); // 16 base64 chars
+        messages.push_back(std::move(u2));
+
+        auto keep_one = prune_images(messages, 1);
+        check(keep_one.dropped == 1 && keep_one.messages[0].images.empty() &&
+                  keep_one.messages[2].images.size() == 1,
+              "prune: keep_turns=1 protects only the last turn");
+        check(keep_one.messages[0].content.rfind("u1", 0) == 0 &&
+                  keep_one.messages[0].content.find("dropped from context") != std::string::npos,
+              "prune: dropped payload leaves a marker, text intact");
+        check(prune_images(messages, 2).dropped == 0, "prune: wider window keeps both");
+        check(prune_images(messages, 0).dropped == 2, "prune: keep_turns=0 drops everything");
+        check(prune_images(messages, 5).dropped == 0, "prune: window larger than history");
+        auto tight = prune_images(messages, 5, 16); // both held = 24 > 16
+        check(tight.dropped == 1 && tight.messages[0].images.empty() &&
+                  tight.messages[2].images.size() == 1,
+              "prune: byte budget drops the OLDEST first");
+        check(tight.bytes_freed == 8, "prune: freed bytes reported");
+        check(prune_images(messages, 5, 100000).dropped == 0,
+              "prune: roomy budget changes nothing");
+        std::vector<Message> no_images = {Message{Role::User, "plain", std::nullopt, {}}};
+        check(prune_images(no_images, 1).messages == no_images,
+              "prune: image-free history untouched");
+    }
+
+    // ---- context estimate counts images (they are what overflows)
+    {
+        Chat text_only;
+        text_only.add(Message{Role::System, "prompt", std::nullopt, {}});
+        Chat with_image = text_only;
+        Message user;
+        user.role = Role::User;
+        user.content = "look";
+        user.images.push_back(make_part(png_bytes(100)));
+        with_image.add(std::move(user));
+        const auto base = context_reading(text_only, std::nullopt);
+        const auto reading = context_reading(with_image, std::nullopt);
+        check(reading.used > base.used + kImageTokenEstimate / 2,
+              "context: an image adds a billed-size estimate");
+        check(reading.breakdown.conversation > base.breakdown.conversation,
+              "context: counted in the conversation class");
+        check(reading.estimated, "context: still an estimate (tilde-marked in the UI)");
+    }
+
+    // ---- config round trip (0 is a legal, persisted value)
+    {
+        AppConfig config;
+        ProviderProfile profile;
+        profile.name = "default";
+        profile.base_url = "https://example.test/v1";
+        profile.api_key = "secret";
+        profile.model = "m1";
+        config.providers = {profile};
+        config.activate_provider("default");
+        config.image_keep_turns = 0;
+        auto reloaded = config_from_json(config_to_json(config), &parse_error);
+        check(reloaded.has_value() && reloaded->image_keep_turns == 0,
+              "config: image_keep_turns=0 survives a round trip");
+        config.image_keep_turns = 3;
+        auto three = config_from_json(config_to_json(config), &parse_error);
+        check(three.has_value() && three->image_keep_turns == 3, "config: non-default persists");
+        config.image_keep_turns = 3; // the default is not written at all
+        auto defaults = config_from_json(config_to_json(config), &parse_error);
+        check(defaults.has_value() && defaults->image_keep_turns == 3,
+              "config: default is 3 turns");
+        check(config_to_json(config).find("image_keep_turns") == std::string::npos,
+              "config: default value stays omitted");
+        auto junk = config_from_json(R"({"image_keep_turns": -5})", &parse_error);
+        check(!junk.has_value() || junk->image_keep_turns == 3, "config: negative falls back");
+        auto explicit_two = config_from_json(R"({"image_keep_turns": 2})", &parse_error);
+        check(explicit_two.has_value() && explicit_two->image_keep_turns == 2,
+              "config: explicit value loads");
+    }
+
+    // ---- TUI registry knows the command (Tab completion + listing)
+    {
+        const auto matches = tui::slash_matches("/im");
+        check(matches.size() == 1 && matches[0] == "/image", "tui: /image completes");
+        const auto commands = tui::slash_commands();
+        check(std::find(commands.begin(), commands.end(), std::string_view("/image")) !=
+                  commands.end(),
+              "tui: /image registered");
+    }
+
+    // ---- file tool: an image is named as an image, not as "use run_bash"
+    {
+        FileToolsConfig fc;
+        fc.workspace = std::filesystem::canonical(root);
+        FileRuntime runtime(fc);
+        const auto result = runtime.call(ToolCall{"1", "read_file", R"({"path":"shot.png"})"},
+                                         [] { return false; });
+        check(result.is_error, "file tool: read_file still refuses the payload");
+        check(result.text.find("image/png") != std::string::npos &&
+                  result.text.find("--image") != std::string::npos,
+              "file tool: the hint names the format and the attachment route");
+        check(result.text.find("NUL found") == std::string::npos,
+              "file tool: an image is not reported as an opaque binary");
+        const auto other = runtime.call(ToolCall{"1", "read_file", R"({"path":"notes.txt"})"},
+                                        [] { return false; });
+        check(!other.is_error, "file tool: text reads unaffected");
+    }
+
+    std::filesystem::remove_all(root);
+    std::filesystem::remove_all(outside);
+}
+
 void test_input_history() {
     // Design 023: sanitized unified ↑/↓ history + slash-line persistence.
     using mini_agent::tui::append_slash_history;
@@ -3636,6 +4158,7 @@ int main() {
     test_pane_helpers();
     test_input_history();
     test_git_tools();
+    test_image_input();
     if (failures) {
         std::cerr << failures << " check(s) failed\n";
         return EXIT_FAILURE;

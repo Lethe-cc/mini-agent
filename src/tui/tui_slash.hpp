@@ -1,20 +1,21 @@
 #pragma once
 // TUI slash dispatcher (019 P4 / §8). Template over run_loop context.
-#include <string_view>
-#include <nlohmann/json.hpp>
-#include "tui_workers.hpp"
-#include "tui_turn.hpp"
-#include "tui_sidebar.hpp"
-#include "mini_agent/tui.hpp"
 #include "mini_agent/config.hpp"
-#include "mini_agent/session.hpp"
-#include "mini_agent/provider.hpp"
-#include "mini_agent/tools.hpp"
+#include "mini_agent/context.hpp"
 #include "mini_agent/highlight.hpp"
+#include "mini_agent/image.hpp" // 026: /image staging
+#include "mini_agent/log.hpp"
 #include "mini_agent/md.hpp"
 #include "mini_agent/models_dev.hpp"
-#include "mini_agent/log.hpp"
-#include "mini_agent/context.hpp"
+#include "mini_agent/provider.hpp"
+#include "mini_agent/session.hpp"
+#include "mini_agent/tools.hpp"
+#include "mini_agent/tui.hpp"
+#include "tui_sidebar.hpp"
+#include "tui_turn.hpp"
+#include "tui_workers.hpp"
+#include <nlohmann/json.hpp>
+#include <string_view>
 
 namespace mini_agent::tui {
 template <class Ctx>
@@ -40,6 +41,7 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
             S.screen.commit("          /version (build identity: version · commit · built)");
             S.screen.commit("          /sidebar on|off (tree + changed files)");
             S.screen.commit("          /preview <path> (show a file; .md renders)");
+            S.screen.commit("          /image <path> (attach to next message; /image clear)");
             S.screen.commit("          /shell [cmd] (leave the terminal to a shell)");
             S.screen.commit("          /exit");
             S.screen.commit("Each of /provider /login /model saves on its own;");
@@ -593,6 +595,11 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
                 S.history.push_back(std::move(h));
             S.hist_pos = S.history.size();
             S.history_draft.clear();
+            // 026: staged attachments belong to the session that staged them.
+            if (!S.pending_images.empty()) {
+                S.pending_images.clear();
+                S.screen.commit("[info] cleared staged images for the session switch");
+            }
             S.logger->event("session_switch", {{"id", S.session.meta.id},
                                              {"fresh", fresh ? "new" : "resume"},
                                              {"temp", S.temp_mode ? "on" : "off"}});
@@ -854,6 +861,70 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
                           (S.config.workspace == std::filesystem::current_path().string()
                                ? "(matches launch cwd)"
                                : "run_bash now starts inside it"));
+            return true;
+        }
+        if (line.rfind("/image", 0) == 0) {
+            // 026 (design 026 §4): stage an image for the NEXT message. The
+            // payload stays in memory until run_turn commits it; the command
+            // never sends anything on its own, so /image before a prompt is
+            // explicit ("attach, then ask").
+            const auto arg = arg_of(line);
+            if (arg.empty()) {
+                S.screen.commit(
+                    "usage: /image <path> (attach to the next message; png/jpeg/gif/webp,"
+                    " workspace-bounded) · /image clear");
+                if (!S.pending_images.empty()) {
+                    for (const auto& image : S.pending_images) {
+                        S.screen.commit(mini_agent::image_summary_line(
+                            image.display_path, image.media_type, image.raw_bytes));
+                    }
+                    S.screen.commit(std::to_string(S.pending_images.size()) + " staged · sent with"
+                                                                              " your next Enter");
+                }
+                return true;
+            }
+            if (arg == "clear" || arg == "off") {
+                if (S.pending_images.empty()) {
+                    S.screen.commit("[info] no image staged");
+                    return true;
+                }
+                S.pending_images.clear();
+                S.screen.commit("[ok] staged images cleared");
+                return true;
+            }
+            if (S.pending_images.size() >= mini_agent::kMaxImagesPerTurn) {
+                S.screen.commit("[error] at most " + std::to_string(mini_agent::kMaxImagesPerTurn) +
+                                " images per message · /image clear to restart");
+                return true;
+            }
+            std::string root_text = S.config.workspace;
+            if (root_text.empty()) {
+                std::error_code ec;
+                root_text =
+                    std::filesystem::canonical(std::filesystem::current_path(), ec).string();
+                if (ec) {
+                    S.screen.commit("[error] cannot resolve the workspace for /image");
+                    return true;
+                }
+            }
+            std::string image_error;
+            auto loaded = mini_agent::load_image_attachments(
+                std::filesystem::path(root_text), {std::string(arg)}, mini_agent::kMaxImagesPerTurn,
+                mini_agent::kMaxImageBytes, &image_error);
+            if (!loaded || loaded->empty()) {
+                S.screen.commit("[error] image: " + sanitize_display(image_error.empty()
+                                                                         ? std::string("unreadable")
+                                                                         : image_error));
+                return true;
+            }
+            for (auto& attachment : *loaded) {
+                S.screen.commit(
+                    "[ok] " +
+                    sanitize_display(mini_agent::image_summary_line(
+                        attachment.display_path, attachment.media_type, attachment.raw_bytes)) +
+                    " · staged, sent with your next message");
+                S.pending_images.push_back(std::move(attachment));
+            }
             return true;
         }
         if (line.rfind("/preview", 0) == 0) {

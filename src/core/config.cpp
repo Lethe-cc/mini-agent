@@ -3,6 +3,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -353,6 +355,10 @@ std::string config_to_json(const AppConfig& config) {
         root["max_tool_rounds"] = config.max_tool_rounds;
     if (config.tool_timeout_seconds != 30)
         root["tool_timeout_seconds"] = config.tool_timeout_seconds;
+    // 026: written only when it differs from the default (3); 0 is legal and
+    // persists as 0 (drop-on-commit), which the loader reads explicitly.
+    if (config.image_keep_turns != 3)
+        root["image_keep_turns"] = config.image_keep_turns;
     if (!config.mcp_servers.empty()) {
         root["mcp_servers"] = nlohmann::json::object();
         for (const auto& server : config.mcp_servers) {
@@ -505,6 +511,12 @@ std::optional<AppConfig> config_from_json(std::string_view text, std::string* er
     };
     config.max_tool_rounds = get_size("max_tool_rounds", config.max_tool_rounds);
     config.tool_timeout_seconds = get_size("tool_timeout_seconds", config.tool_timeout_seconds);
+    // 026: unlike the getters above, 0 is a legal value here (drop image
+    // payloads as soon as the turn commits: nothing persists into the
+    // session file), so it is read explicitly. Negative/garbage falls back.
+    if (auto it = parsed.find("image_keep_turns");
+        it != parsed.end() && it->is_number_integer() && it->get<int64_t>() >= 0)
+        config.image_keep_turns = static_cast<std::size_t>(it->get<int64_t>());
 
     if (auto servers = parsed.find("mcp_servers");
         servers != parsed.end() && servers->is_object()) {
@@ -711,6 +723,22 @@ AppConfig load_config_merged(std::string* file_error) {
         const std::string approval = v;
         if (approval == "ask" || approval == "allowlist" || approval == "off")
             config.tool_approval = approval; // invalid values keep file config
+    }
+    // 026 (design 026 §4): image payload lifetime, in committed User turns.
+    // "0" is meaningful (never persist a payload past the turn that sent it),
+    // so 0 must survive the non-empty env convention. Non-numeric or absurdly
+    // large values keep the prior config (invalid values never guess).
+    if (const char* v = env_nonempty("MINI_AGENT_IMAGE_KEEP_TURNS")) {
+        const std::string text = v;
+        const bool digits = std::all_of(text.begin(), text.end(), [](char c) {
+            return std::isdigit(static_cast<unsigned char>(c)) != 0;
+        });
+        // A huge value just means "never drop by turn age" -- the byte budget
+        // still bounds the history, so clamp rather than reject. Six digits
+        // max keeps stoul trivially in range; longer reads as invalid.
+        if (digits && text.size() <= 6)
+            config.image_keep_turns =
+                std::min<std::size_t>(static_cast<std::size_t>(std::stoul(text)), 1024);
     }
     if (env_nonempty("MINI_AGENT_NO_MCP"))
         config.mcp_servers.clear(); // tri-state debug switch (008 5.3)

@@ -189,9 +189,30 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(resp)
             return
-        last_user = next(
-            (m["content"] for m in reversed(messages) if m.get("role") == "user"), ""
-        )
+        # 026: a User message may carry multimodal content (parts array with
+        # text + image_url blocks). Flatten to text for the scripted routing
+        # below and count the image blocks so a reply can prove the mock saw
+        # them (the whole point of the image E2E: the wire shape parses).
+        def flatten(content):
+            if isinstance(content, str):
+                return content, 0
+            if isinstance(content, list):
+                text = "".join(
+                    b.get("text", "") for b in content
+                    if isinstance(b, dict) and b.get("type") == "text"
+                )
+                images = sum(
+                    1 for b in content
+                    if isinstance(b, dict) and b.get("type") == "image_url"
+                )
+                return text, images
+            return str(content), 0
+
+        last_user, image_count = "", 0
+        for m in reversed(messages):
+            if m.get("role") == "user":
+                last_user, image_count = flatten(m.get("content", ""))
+                break
         if not self.headers.get("Authorization", "").startswith("Bearer "):
             self.send_error(401)
             return
@@ -213,8 +234,13 @@ class Handler(BaseHTTPRequestHandler):
             seq = [{"choices": [{"delta": {"content": f"tool said: {tool_text[:60]}"}}]},
                    {"choices": [{"delta": {}, "finish_reason": "stop"}]}]
         else:
+            echo = f" {last_user[:40]}"
+            if image_count:
+                # 026: naming the count is the assertion -- the multimodal
+                # body parsed, so the image blocks reached the server.
+                echo += f" [{image_count} image(s) seen]"
             seq = [{"choices": [{"delta": {"content": "echo:"}}]},
-                   {"choices": [{"delta": {"content": f" {last_user[:40]}"}}]},
+                   {"choices": [{"delta": {"content": echo}}]},
                    {"choices": [{"delta": {}, "finish_reason": "stop"}]}]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")

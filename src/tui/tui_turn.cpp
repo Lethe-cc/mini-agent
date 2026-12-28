@@ -12,7 +12,8 @@
 
 namespace mini_agent::tui {
 
-void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std::string user_msg) {
+void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std::string user_msg,
+                     std::vector<ImageAttachment> images) {
     auto provider_config = turn_config.to_provider();
     provider_config.reasoning_live = &S.reasoning_live; // v4.11 panel
     // 014 (design 014 §5): metadata-only retry notification; never
@@ -145,6 +146,11 @@ void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std
         // chat during the turn are gated exactly as before: the
         // only writer window is the commit at turn end, and the
         // same-turn success write happened in the old design too.
+        // 026: attachments ride the turn's User message (design 026 §4);
+        // the loop prunes payloads at the commit boundary.
+        turn_options.images = std::move(images);
+        turn_options.image_keep_turns = turn_config.image_keep_turns;
+        turn_options.images_pruned_out = &r.images_pruned;
         r.reply = run_turn(
             chat, provider, user_msg, [&](std::string_view d) { S.bridge.append_delta(d); },
             [&] { return S.abort_requested.load(); }, turn_options);

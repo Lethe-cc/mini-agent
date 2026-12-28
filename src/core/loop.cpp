@@ -1,5 +1,7 @@
 #include "mini_agent/loop.hpp"
 
+#include "mini_agent/image.hpp" // 026: attach_images / prune_images
+
 #include <chrono>
 #include <cstddef>
 #include <optional>
@@ -63,6 +65,12 @@ std::string run_turn(Chat& chat, Provider& provider, std::string_view user_input
     Message user;
     user.role = Role::User;
     user.content.assign(user_input);
+    // 026 (design 026 §4): attachments ride the same message the model
+    // sees; attach_images mirrors a marker line into the text body so the
+    // transcript, /context and /compact stay meaningful without knowing
+    // anything about images.
+    if (!options.images.empty())
+        attach_images(&user, options.images);
 
     // Outgoing history = stored history + this user message. The stored
     // chat is only mutated once the whole turn (all tool rounds included)
@@ -221,6 +229,31 @@ std::string run_turn(Chat& chat, Provider& provider, std::string_view user_input
         if (message.role == Role::System)
             continue; // defensive: no System message belongs after the prefix
         chat.add(Message{message});
+    }
+    // 026 (design 026 §5): image payloads are pruned at the commit boundary,
+    // once -- the live history is then the only rule set (requests, the
+    // session file and the context reading all inherit the bound) instead of
+    // a second request-side filter. The model DID see every image this turn
+    // (staging carried it), and the text marker survives, so the transcript
+    // stays honest about what was said.
+    {
+        bool any_images = false;
+        for (const auto& message : chat.messages()) {
+            if (!message.images.empty()) {
+                any_images = true;
+                break;
+            }
+        }
+        if (any_images) {
+            auto pruned = prune_images(chat.messages(), options.image_keep_turns,
+                                       options.image_session_bytes);
+            if (pruned.dropped)
+                chat.replace(std::move(pruned.messages));
+            if (options.images_pruned_out)
+                *options.images_pruned_out = pruned.dropped;
+        } else if (options.images_pruned_out) {
+            *options.images_pruned_out = 0;
+        }
     }
     return final_text;
 }

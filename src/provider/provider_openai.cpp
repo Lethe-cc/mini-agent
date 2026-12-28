@@ -1,5 +1,7 @@
 #include "mini_agent/provider.hpp"
 
+#include "mini_agent/image.hpp" // 026: image_data_url (wire mapping of the neutral part)
+
 #include <curl/curl.h>
 #include <sys/stat.h>
 
@@ -212,6 +214,33 @@ std::string request_body(const Chat& chat, const std::string& model, const std::
         root["reasoning_effort"] = reasoning_effort;
     }
     root["messages"] = nlohmann::json::parse(chat_to_json(chat));
+    // 026 (design 026 §4): map the neutral image side field to the OpenAI
+    // multimodal wire shape -- content becomes a parts array with the text
+    // first, then one image_url block per image (data URL; base64 inline is
+    // what every OpenAI-compatible gateway accepts, no upload endpoint
+    // assumed). Storage stays vendor-neutral exactly like ToolCall (008
+    // 5.2): text-only messages never enter this branch, so their wire shape
+    // is byte-identical to pre-026 (regression hook).
+    for (auto& message : root["messages"]) {
+        auto images_it = message.find("images");
+        if (images_it == message.end() || !images_it->is_array() || images_it->empty())
+            continue;
+        nlohmann::json blocks = nlohmann::json::array();
+        const std::string text = message.value("content", std::string());
+        if (!text.empty())
+            blocks.push_back({{"type", "text"}, {"text", text}});
+        for (const auto& image : *images_it) {
+            if (!image.is_object())
+                continue; // chat_from_json already validated the shape
+            mini_agent::ImagePart part;
+            part.media_type = image.value("media_type", std::string());
+            part.data_b64 = image.value("data", std::string());
+            blocks.push_back(
+                {{"type", "image_url"}, {"image_url", {{"url", image_data_url(part)}}}});
+        }
+        message["content"] = std::move(blocks);
+        message.erase("images"); // side field is ours, not the gateway's
+    }
     // Assistant messages carrying tool_calls must send the wire shape
     // {id, type:"function", function:{name, arguments}} (design 008 5.2:
     // storage stays vendor-neutral, the Provider maps here).

@@ -19,12 +19,17 @@ std::string session_to_json(const SessionMeta& meta, const Chat& chat) {
     // history forces schema_version 2, because a v1 build would drop
     // tool_calls on read and leave orphan Tool messages that replay wrongly.
     int version = meta.schema_version;
+    bool images_present = false;
     for (const auto& message : chat.messages()) {
-        if (message.has_tool_data()) {
+        if (message.has_tool_data())
             version = std::max(version, kToolSchemaVersion);
-            break;
-        }
+        images_present = images_present || message.has_image_data();
     }
+    // 026: image payloads force version 3 -- a pre-026 build would either
+    // fail closed or (once tolerant) silently drop the images, so it must
+    // refuse instead.
+    if (images_present)
+        version = std::max(version, kImageSchemaVersion);
     root["meta"]["schema_version"] = version;
     root["meta"]["id"] = meta.id;
     root["meta"]["created_at"] = meta.created_at;
@@ -63,14 +68,15 @@ std::optional<Session> session_from_json(std::string_view text, std::string* err
         return std::nullopt;
     }
     const auto version = version_it->get<int>();
-    if (version > kToolSchemaVersion) {
-        // Forward rejection (design 007 section 5.5). v1 builds max out at 1,
-        // so a v2 file read by a v1 binary takes this path with a clear
-        // "upgrade" hint instead of silently corrupting the tool round-trip.
+    if (version > kImageSchemaVersion) {
+        // Forward rejection (design 007 section 5.5). v1 builds max out at 1
+        // and v2 builds at 2, so a newer file read by an older binary takes
+        // this path with a clear "upgrade" hint instead of silently
+        // corrupting the tool round-trip or dropping image payloads (026).
         if (error)
             *error = "session schema_version " + std::to_string(version) +
                      " is newer than this build supports (max " +
-                     std::to_string(kToolSchemaVersion) + "); upgrade mini-agent";
+                     std::to_string(kImageSchemaVersion) + "); upgrade mini-agent";
         return std::nullopt;
     }
     Session session;

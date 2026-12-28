@@ -96,6 +96,14 @@ struct AppConfig {
     std::vector<std::string> tool_allowlist;
     std::size_t max_tool_rounds = 8;
     std::size_t tool_timeout_seconds = 30;
+    // 026 (design 026 §4): how many committed User turns keep image payloads
+    // in the history (and therefore in later requests / the session file).
+    // Default 3: a screenshot stays answerable for a few follow-up questions
+    // instead of dying with the turn that attached it. 0 = payloads never
+    // persist past the turn that sent them. The byte budget in image.hpp
+    // bounds the rest, so a larger value is safe but rarely useful.
+    // Env: MINI_AGENT_IMAGE_KEEP_TURNS.
+    std::size_t image_keep_turns = 3;
     std::vector<McpServerConfig> mcp_servers;
 
     // v7 (design 013): named provider profiles are the only persisted LLM

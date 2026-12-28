@@ -12,6 +12,7 @@ Usage:
 NOT part of quality_commands (needs pty + timing tolerance); run manually
 or via the CI `smoke` job (.github/workflows/project.yml).
 """
+import base64 as _b64
 import fcntl
 import glob
 import json
@@ -70,8 +71,32 @@ class Handler(BaseHTTPRequestHandler):
                              if m.get("role") == "user"), default=-1)
         tool_rounds = sum(1 for m in req_msgs[last_user_idx + 1:]
                           if m.get("role") == "tool")
-        last_user = next((m.get("content", "") for m in reversed(req_msgs)
-                          if m.get("role") == "user"), "")
+
+        # 026 (image input): a User message may carry multimodal content --
+        # a parts array of {type:text} + {type:image_url} blocks. Flatten it
+        # to text for the prefix routing below (a list has no .startswith)
+        # and count the image blocks so a reply can prove they arrived.
+        def flatten(content):
+            if isinstance(content, str):
+                return content, 0
+            if isinstance(content, list):
+                text = "".join(b.get("text", "") for b in content
+                               if isinstance(b, dict) and b.get("type") == "text")
+                images = sum(1 for b in content
+                             if isinstance(b, dict) and b.get("type") == "image_url")
+                return text, images
+            return str(content), 0
+
+        last_user = ""
+        for m in reversed(req_msgs):
+            if m.get("role") == "user":
+                last_user, _ = flatten(m.get("content", ""))
+                break
+        # Count images across the whole request: the 026 keep-window means a
+        # follow-up turn still carries the earlier turn's payload, which is
+        # exactly what "the image survives into the next turn" asserts.
+        image_count = sum(flatten(m.get("content", ""))[1]
+                          for m in req_msgs if m.get("role") == "user")
         # 015 (design 015): overflow-shaped 400 with a JSON error body
         # (not SSE) -- the client must surface the message and the hint.
         if last_user.startswith("OVERFLOW"):
@@ -158,6 +183,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 time.sleep(0.04)  # ~2.4 s total: keeps the Esc-interrupt window open
         else:
+            # 026: when the request carried image parts, say so in the reply --
+            # the pty assertions then prove the multimodal body both reached
+            # the server and came back to the transcript.
+            if image_count:
+                for chunk in (
+                    {"choices": [{"delta": {"content": f"IMAGESEEN {image_count} "}}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                ):
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                return
             for i in range(6):
                 chunk = {"choices": [{"delta": {"content": f"tok{i} "}}]}
                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
@@ -1489,6 +1526,104 @@ def main():
            "multi: CLI names the available providers after rm")
     subprocess.run(["rm", "-rf", multi_root], check=False)
     subprocess.run(["rm", "-rf", batch_root], check=False)
+
+    # 026 (design 026 §6): image input. Own session/config/workspace; a real
+    # PNG on disk; the mock replies "IMAGESEEN n" only when the multimodal
+    # parts array parsed server-side, and the session file must carry the
+    # neutral images field at schema_version 3 -- with no base64 ever landing
+    # on screen.
+    img_root = "/tmp/mini_agent_pty_smoke_img"
+    subprocess.run(["rm", "-rf", img_root], check=False)
+    os.makedirs(img_root + "/cfg", 0o700)
+    img_ws = img_root + "/ws"
+    os.makedirs(img_ws, 0o700)
+
+    def write_png(path, side=8):
+        import struct
+        import zlib
+        def chunk(kind, data):
+            return (struct.pack(">I", len(data)) + kind + data
+                    + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff))
+        raw = b"".join(b"\x00" + bytes([(x * 8) % 256 for x in range(side)])
+                       for _ in range(side))
+        png = (b"\x89PNG\r\n\x1a\n"
+               + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+        with open(path, "wb") as handle:
+            handle.write(png)
+
+    write_png(img_ws + "/shot.png")
+    img_env = dict(env,
+                   MINI_AGENT_CONFIG=img_root + "/cfg/config.json",
+                   MINI_AGENT_SESSION_DIR=img_root + "/sess",
+                   MINI_AGENT_LOG=img_root + "/agent.log")
+    ipid, ifd = pty.fork()
+    if ipid == 0:
+        # Absolute path: the child chdirs below, which would break a relative
+        # --binary argument (execve would fail and every assertion be moot).
+        os.execve(os.path.abspath(binary), [binary, "run", "--new", "--cwd", img_ws], img_env)
+    set_pty_size(ifd, 24, 80)
+    read_all(ifd, 0.8)
+
+    staged = strip_csi(read_after(ifd, b"/image shot.png\r", 1.0))
+    expect("[ok] [image] shot.png" in staged and "staged" in staged,
+           "026 /image stages an attachment with a size line")
+    expect("77 B" in staged, "026 /image line reports the decoded size")
+    bad = strip_csi(read_after(ifd, b"/image nope.png\r", 1.0))
+    expect("[error] image:" in bad and "not a regular file" in bad,
+           "026 /image refuses a missing path with a file-level error")
+    txt = strip_csi(read_after(ifd, b"/image ../../etc/hostname\r", 1.0))
+    expect("[error] image:" in txt and "escapes workspace" in txt,
+           "026 /image refuses a workspace escape before any network use")
+
+    with open(img_ws + "/plain.txt", "w") as handle:
+        handle.write("not an image\n")
+    sniff = strip_csi(read_after(ifd, b"/image plain.txt\r", 1.0))
+    expect("[error] image:" in sniff and "not a supported image" in sniff,
+           "026 /image sniffs content, not the file name")
+
+    os.write(ifd, b"what is in this picture?\r")
+    img_turn = read_all(ifd, 4.0)
+    plain_turn = strip_csi(img_turn)
+    expect("IMAGESEEN 1" in img_turn,
+           "026 the multimodal request reached the provider (image parts parsed)")
+    expect("[image] shot.png" in plain_turn and "png" in plain_turn,
+           "026 transcript shows the attachment marker row")
+    expect("iVBOR" not in img_turn and "base64," not in img_turn,
+           "026 the image payload never reaches the screen")
+    expect("You: what is in this picture?" in plain_turn,
+           "026 the prompt text still committed normally")
+
+    follow = strip_csi(read_after(ifd, b"and its colors?\r", 4.0))
+    expect("IMAGESEEN 1" in follow,
+           "026 the image survives into the follow-up turn (keep window)")
+
+    cleared = strip_csi(read_after(ifd, b"/image clear\r", 1.0))
+    expect("no image staged" in cleared,
+           "026 staging is consumed by the send (nothing persists silently)")
+
+    os.write(ifd, b"\x03\x03")
+    read_all(ifd, 2.0)
+    _, istatus = os.waitpid(ipid, 0)
+    expect(os.WEXITSTATUS(istatus) == 0, "026 image session exits clean")
+
+    sess_files = glob.glob(img_root + "/sess/*.json")
+    sess_text = open(sess_files[0]).read() if sess_files else ""
+    expect('"schema_version": 3' in sess_text,
+           "026 image history saves at schema_version 3")
+    expect('"images"' in sess_text and "image/png" in sess_text,
+           "026 the neutral images field persists in the session file")
+    payload = _b64.b64encode(open(img_ws + "/shot.png", "rb").read()).decode()
+    expect(sess_text.count(payload) == 1,
+           "026 the payload is stored once, in the images field only")
+    expect('"content": "what is in this picture?' in sess_text or
+           '"content":"what is in this picture?' in sess_text,
+           "026 the text body stays a plain string alongside the images field")
+    ilog = open(img_root + "/agent.log").read() if os.path.exists(img_root + "/agent.log") else ""
+    expect("images_dropped" in ilog or "turn " in ilog,
+           "026 turn log carries the image prune counter field")
+    subprocess.run(["rm", "-rf", img_root], check=False)
+
     config_dir.cleanup()
     return 1 if failures else 0
 

@@ -27,6 +27,21 @@ struct ToolCall {
     friend bool operator==(const ToolCall& lhs, const ToolCall& rhs) noexcept;
 };
 
+// 026 (image input): one image carried by a message. The storage shape is
+// vendor-neutral -- {media_type, base64 payload} split out of the data URI;
+// the Provider maps it to the OpenAI `image_url` wire shape, session files
+// store it as a neutral block (same rule as ToolCall, design 008 5.2).
+// Deliberately no `kind` tag yet: images are the only non-text attachment
+// this build sends, so a discriminant would be dead weight; the text body
+// stays in Message::content (single source -- the transcript, token
+// estimates, /compact and the export keep working unchanged).
+struct ImagePart {
+    std::string media_type; // sniffed from magic bytes: "image/png" ...
+    std::string data_b64;   // base64 of the raw bytes, no data-URI prefix
+
+    friend bool operator==(const ImagePart& lhs, const ImagePart& rhs) noexcept;
+};
+
 struct Message {
     Role role = Role::User;
     std::string content;
@@ -35,12 +50,33 @@ struct Message {
     // Assistant messages that request invocations.
     std::optional<std::string> tool_call_id;
     std::vector<ToolCall> tool_calls;
+    // 026: empty for every text-only message, so serialization and the
+    // request body stay byte-identical to pre-026 (regression hook).
+    std::vector<ImagePart> images;
+
+    // The four-argument form every existing call site (src + tests) uses.
+    // Declared because 026 appended a fifth member: without it, aggregate
+    // initialization would trip -Werror=missing-field-initializers at every
+    // site. Images are set explicitly (see attach_images), never here.
+    Message() = default;
+    Message(Role message_role, std::string message_content,
+            std::optional<std::string> message_tool_call_id = std::nullopt,
+            std::vector<ToolCall> message_tool_calls = {})
+        : role(message_role), content(std::move(message_content)),
+          tool_call_id(std::move(message_tool_call_id)), tool_calls(std::move(message_tool_calls)) {
+    }
 
     // True when either tool field is non-empty: forces session files to
     // schema_version 2 so v1 builds refuse rather than silently drop them
     // (design 008 section 4: orphan Tool messages would replay wrongly).
     bool has_tool_data() const noexcept {
         return tool_call_id.has_value() || !tool_calls.empty();
+    }
+    // 026: forces schema_version 3. A pre-026 build reading the array
+    // content either fails closed or (once tolerant) silently drops the
+    // image, so an old binary must refuse instead.
+    bool has_image_data() const noexcept {
+        return !images.empty();
     }
 
     friend bool operator==(const Message& lhs, const Message& rhs) noexcept;

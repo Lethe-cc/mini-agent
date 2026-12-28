@@ -32,6 +32,9 @@ struct TurnResult {
     // the model still requesting tools (its closing calls were stripped). The
     // reply may be empty -- the UI must say WHY the turn stopped.
     bool budget_exhausted = false;
+    // 026: image payloads the loop pruned from the stored history at commit
+    // (metadata for the transcript note; success-only, same boundary).
+    std::size_t images_pruned = 0;
 };
 
 struct TurnState {
@@ -51,7 +54,9 @@ struct TurnState {
 
 // Worker body: runs one turn off-thread. Writes S.result / S.turn_done only;
 // screen/logger stay on the main thread. `chat` is the stored session chat
-// (run_turn commits to it only on success).
-void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std::string user_msg);
+// (run_turn commits to it only on success). `images` are the 026 attachments
+// the user staged for this turn (moved in; empty for a normal text turn).
+void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std::string user_msg,
+                     std::vector<ImageAttachment> images = {});
 
 } // namespace mini_agent::tui
