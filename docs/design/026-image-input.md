@@ -25,7 +25,7 @@
 
 范围外（明确不做）：
 
-- **工具结果不返回图片**（`tools.hpp` 注释钉死）：Tool 消息在 OpenAI 线上必须 string content，数组 content 是被各网关验证不一致的形状（008 §9 R2 纪律）。需要图给模型看时走用户附件通道。
+- **工具结果不返回图片**（`tools.hpp` 注释钉死）：Tool 消息在 OpenAI 线上必须 string content，数组 content 是被各网关验证不一致的形状（008 §9 R2 纪律）。需要图给模型看时走用户附件通道。〔2026-12-29 附件调研修正事实边界：Responses 线的工具输出图已有实现（Codex `FunctionCallOutputContentItem::InputImage`），但 mini-agent 走的 Chat Completions 兼容线上仍无公共子集，结论不变；详见 [file-attachment-survey](../references/file-attachment-survey.md) §1/§6〕
 - 不做图片上传端点/URL 引用模式：只支持 base64 data URL 内联，这是所有主流兼容网关的公共子集。
 - 不做 SVG：主流 vision 网关不接受（实现核对，2026-12-28）。
 - 不做模型 vision 能力探测：仓库模型元数据（models.dev 快照）只有上下文窗/推理档，没有 modality 位；凭现有数据无法可靠拒绝非 vision 模型，误判成本高于收益。发错模型的后果是一条网关 400，由既有错误路径呈现。能力门禁留作后续设计输入（见 §9 D5）。
@@ -120,7 +120,7 @@ Provider 把中性 side field 映射为 OpenAI 多模态 parts：`content` → `
 - **D2（修复）**：失败/中断回合吞掉暂存图片 + 加载不校验消息角色 → `TurnResult::images_returned` 归还、`chat_from_json` 角色门禁（§6）。
 - **D3（修复）**：`save`/`save_backup` 可写出加载器拒收的文件 → 写前 `kMaxFileBytes` 拒绝（§6）。
 - **D4（修复）**：`TurnOptions::image_session_bytes` 是无人赋值的死参数 → 删除，字节预算固定为 `kMaxImageSessionBytes` 常量并在 loop.hpp 注释写明"这是存储协议决策，不是回合选项"；顺带清零 image.cpp 的 tidy 新增告警、格式化新代码块、拆开混入的 models.dev 数据刷新（提交卫生，见交付说明）。
-- **D5（不做，记录）**：非 vision 模型无门禁（§2）；`kImageTokenEstimate`=1400 是粗估常数，各网关真实计费形状不同；6 MiB 图片 + 长转录仍可触发保存拒绝（D3 把它变成显式错误而非不可读档，进一步的用户侧瘦身工具未建）。
+- **D5（不做，记录）**：非 vision 模型无门禁（§2）；`kImageTokenEstimate`=1400 是粗估常数，各网关真实计费形状不同；6 MiB 图片 + 长转录仍可触发保存拒绝（D3 把它变成显式错误而非不可读档，进一步的用户侧瘦身工具未建）。2026-12-29 六家附件调研（[file-attachment-survey](../references/file-attachment-survey.md)）给出零依赖可落地的替代模式：请求侧按 400 错误模式 strip（历史保图，Codewhale/opencode 式），已列为该缺口的首选后续输入。
 - **D6（不做，记录）**：`/compact` 摘要区不清图片 payload（§6）；`MINI_AGENT_IMAGE_KEEP_TURNS` 仅 env/config，TUI 无 `/image keep` 即时开关（config 文件编辑可用）。
 
 ## 最终核对
