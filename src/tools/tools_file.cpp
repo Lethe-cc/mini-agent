@@ -38,15 +38,20 @@ bool get_string(const nlohmann::json& args, const char* key, std::string* out,
 // 026: one-line model+user hint for a binary read_file/preview_file target.
 // Names the image route only when the bytes really sniff as an image, so the
 // generic "use run_bash" advice stays correct for other binaries.
+std::string binary_note_media(const std::filesystem::path& path, const std::string& media,
+                              std::size_t size) {
+    const std::string name = path.filename().string();
+    return "image file (" + media + ", " + format_byte_size(size) +
+           "); this build sends images only as user attachments (ask the user to attach it, e.g."
+           " mini-agent ask --image " +
+           (name.empty() ? "PATH" : name) + " ...)";
+}
+
 std::string binary_note(const std::filesystem::path& path, const std::string& content) {
     const std::string media = sniff_image_media_type(content);
     if (media.empty())
         return "binary file (NUL found); use run_bash";
-    const std::string name = path.filename().string();
-    return "image file (" + media + ", " + format_byte_size(content.size()) +
-           "); this build sends images only as user attachments (ask the user to attach it, e.g."
-           " mini-agent ask --image " +
-           (name.empty() ? "PATH" : name) + " ...)";
+    return binary_note_media(path, media, content.size());
 }
 
 // 026 auto-attach: refusal result builder shared by read_file/preview_file.
@@ -54,11 +59,55 @@ std::string binary_note(const std::filesystem::path& path, const std::string& co
 // (never model-visible): the TUI offers to stage it as a pending attachment
 // so the user only has to press Enter. Non-image binaries get no hint.
 ToolResult image_refusal(const std::string& path_raw, const std::filesystem::path& resolved,
-                         const std::string& content) {
-    ToolResult result{path_raw + ": " + binary_note(resolved, content), true};
-    if (!sniff_image_media_type(content).empty())
-        result.image_path_hint = resolved.string();
+                         const std::string& media, std::size_t size) {
+    ToolResult result{path_raw + ": " + binary_note_media(resolved, media, size), true};
+    result.image_path_hint = resolved.string();
     return result;
+}
+
+// 026 fix (2026-12-30, maintainer report): the size gate used to fire
+// BEFORE any image sniffing, so a 129 KiB screenshot got the text-oriented
+// "read a line range or use search_text" advice -- useless for a PNG -- and
+// the auto-attach hint never existed. The image path has its OWN budget
+// (kMaxImageBytes, 4 MiB -- exactly what an attachment accepts), so the
+// 64 KiB text limit must never pre-empt it: an oversized file gets a
+// bounded 16-byte header sniff (magic bytes live in the header) before the
+// too-large wording is produced. have_content = the text limit already
+// accepted the file (sniff the full bytes instead of re-opening).
+// Returns nullopt for non-images and for images past even the attachment
+// cap (there the generic too-large error stays honest: the user CANNOT
+// attach it as-is either; downsizing really is the fix).
+std::optional<ToolResult> image_gate(const std::string& path_raw,
+                                     const std::filesystem::path& resolved, bool have_content,
+                                     const std::string& content) {
+    if (have_content) {
+        const std::string media = mini_agent::sniff_image_media_type(content);
+        if (media.empty())
+            return std::nullopt;
+        return image_refusal(path_raw, resolved, media, content.size());
+    }
+    std::error_code ec;
+    const std::size_t total = std::filesystem::file_size(resolved, ec);
+    if (ec)
+        return std::nullopt;
+    std::ifstream stream(resolved, std::ios::binary);
+    if (!stream)
+        return std::nullopt;
+    char header[16] = {};
+    stream.read(header, static_cast<std::streamsize>(sizeof(header)));
+    const std::string media =
+        mini_agent::sniff_image_media_type(std::string_view(header, stream.gcount()));
+    if (media.empty())
+        return std::nullopt; // oversized non-image: canonical too-large stays
+    if (total > mini_agent::kMaxImageBytes) {
+        // Past even the attachment cap: no hint (the user CANNOT attach it
+        // as-is), but the honest advice is downscaling -- not line ranges.
+        return ToolResult{path_raw + ": " + binary_note_media(resolved, media, total) +
+                              " -- exceeds the 4 MiB attachment limit too; downscale or "
+                              "convert the image first",
+                          true};
+    }
+    return image_refusal(path_raw, resolved, media, total);
 }
 
 // 026: the binary gate for text-returning file tools. NUL alone is not
@@ -324,10 +373,20 @@ ToolResult FileRuntime::call(const ToolCall& call, const ShouldAbort& should_abo
         if (!fs::is_regular_file(resolved, ec))
             return ToolResult{path_raw + ": not a regular file", true};
         std::string content;
-        if (!read_file_bytes(resolved, config_.read_limit_bytes, &content, &bad))
+        if (!read_file_bytes(resolved, config_.read_limit_bytes, &content, &bad)) {
+            // 026 fix: the text limit rejected the file -- an IMAGE here
+            // still has its own 4 MiB attachment budget, so header-sniff
+            // before reporting "too large" (the old wording sent users to
+            // line ranges/search_text, useless for a PNG, and killed the
+            // auto-attach hint; maintainer report 2026-12-30).
+            if (auto refusal = image_gate(path_raw, resolved, false, {}))
+                return *refusal;
             return bad;
+        }
+        if (auto refusal = image_gate(path_raw, resolved, true, content))
+            return *refusal;
         if (looks_binary(content))
-            return image_refusal(path_raw, resolved, content);
+            return ToolResult{path_raw + ": " + binary_note(resolved, content), true};
         // Line-range slice with cat -n numbering.
         const auto lines = diff_split_lines(content);
         std::size_t from = 1;
@@ -371,10 +430,19 @@ ToolResult FileRuntime::call(const ToolCall& call, const ShouldAbort& should_abo
         if (!fs::is_regular_file(resolved, ec))
             return ToolResult{path_raw + ": not a regular file", true};
         std::string content;
-        if (!read_file_bytes(resolved, config_.read_limit_bytes, &content, &bad))
+        if (!read_file_bytes(resolved, config_.read_limit_bytes, &content, &bad)) {
+            // 026 fix: same oversized-image gate as read_file -- preview_file
+            // is the tool the model reaches for when showing a picture, and
+            // the 64 KiB preview limit must not pre-empt the 4 MiB
+            // attachment budget either.
+            if (auto refusal = image_gate(path_raw, resolved, false, {}))
+                return *refusal;
             return bad;
+        }
+        if (auto refusal = image_gate(path_raw, resolved, true, content))
+            return *refusal;
         if (looks_binary(content))
-            return image_refusal(path_raw, resolved, content);
+            return ToolResult{path_raw + ": " + binary_note(resolved, content), true};
         if (content.empty())
             return ToolResult{"(empty file)", false};
         // The body is carried to the UI via result_preview(); the model

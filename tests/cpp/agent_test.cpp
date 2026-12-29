@@ -4245,6 +4245,43 @@ void test_image_input() {
         const auto text = runtime.call(ToolCall{"1", "read_file", R"({"path":"../README"})"},
                                        [] { return false; });
         check(text.image_path_hint.empty(), "auto-attach: successes carry no hint");
+        // 026 fix (2026-12-30 maintainer report): an image OVER the 64 KiB
+        // text limit but UNDER the 4 MiB attachment budget must route to the
+        // image refusal (hint + attach advice), NOT the text-oriented
+        // "file too large; read a line range" wording.
+        write_bytes(root / "big_shot.png", png_bytes(80u * 1024u));
+        const auto big_img = runtime.call(ToolCall{"1", "read_file", R"({"path":"big_shot.png"})"},
+                                          [] { return false; });
+        check(big_img.is_error && !big_img.image_path_hint.empty(),
+              "oversized image: routes to the image refusal with a hint");
+        check(big_img.text.find("image file") != std::string::npos &&
+                  big_img.text.find("--image") != std::string::npos,
+              "oversized image: names the attachment route");
+        check(big_img.text.find("line range") == std::string::npos,
+              "oversized image: no text-tool nonsense advice");
+        // Past even the 4 MiB attachment cap: named as an image, honest
+        // downscale advice, and NO hint (an unattachable file must not be
+        // staged -- load_image_attachments would refuse it anyway).
+        write_bytes(root / "huge.png", png_bytes(4u * 1024u * 1024u + 64u));
+        const auto huge = runtime.call(ToolCall{"1", "read_file", R"({"path":"huge.png"})"},
+                                       [] { return false; });
+        check(huge.is_error && huge.text.find("downscale") != std::string::npos &&
+                  huge.image_path_hint.empty(),
+              "over-cap image: downscale advice, no hint");
+        // Oversized non-image text keeps the canonical too-large wording.
+        write_bytes(root / "long.txt", std::string(70u * 1024u, 'q'));
+        const auto long_txt = runtime.call(ToolCall{"1", "read_file", R"({"path":"long.txt"})"},
+                                           [] { return false; });
+        check(long_txt.is_error && long_txt.text.find("file too large") != std::string::npos &&
+                  long_txt.image_path_hint.empty(),
+              "oversized text: too-large wording unchanged");
+        // preview_file takes the same gate (the model reaches for it on pics).
+        const auto big_prev =
+            runtime.call(ToolCall{"1", "preview_file", R"({"path":"big_shot.png"})"},
+                         [] { return false; });
+        check(big_prev.is_error && !big_prev.image_path_hint.empty() &&
+                  big_prev.text.find("image file") != std::string::npos,
+              "preview_file: oversized image routes to the hint too");
     }
 
     std::filesystem::remove_all(root);

@@ -97,6 +97,14 @@ Provider 把中性 side field 映射为 OpenAI 多模态 parts：`content` → `
 
 **与 D2 的相互作用（coexistence 规则）**：失败/中断回合的归还由"替换 pending_images"改为**合并去重**（`restore_staged_images`）——回合中途 auto-attach 可能已暂存新图，直接替换会吞掉它们；合并同样过 `image_stage_fits`（回合预算对归还图同样生效，超预算者带 `[hint] returned image dropped` 可见地放弃）。
 
+**超 64 KiB 图片的入口修正（2026-12-30 维护者实测报告）**：初版链路有个致命顺序洞——`read_file`/`preview_file` 先过**文本** 64 KiB 大小门禁才做图片嗅探，于是真实截图（典型 100 KiB~2 MiB）拿到的是"file too large; read a line range or use search_text"这种对 PNG 毫无意义的建议，`image_path_hint` 也从未产生，auto-attach 在最主要的场景下形同虚设（实测：129 KiB 截图预览后无任何 [auto] 行，模型反而误导用户"限制在通道不在大小，压缩也没用"——前半句对、结论被废话文案带偏）。修正：图片路径拥有**自己**的预算（`kMaxImageBytes`=4 MiB，恰是 attach 接受上限），`image_gate()` 在 too-large 文案产出前对超限文件做 16 字节**头部嗅探**（魔数在头部，零成本）：
+
+- ≤4 MiB 的图片 → 正常图片拒绝 + hint（自动暂存照走，用户裸 Enter 即可发送）；
+- >4 MiB 的图片 → 命名图像 + "downscale or convert first" 的**诚实建议**，无 hint（attach 也装不下，暂存注定失败）；
+- 超限非图片 → 原 "file too large" 文案逐字不变（文本读取预算 64 KiB 是上下文问题，刻意不放宽）。
+
+测试：agent_test 新增 oversized-image 矩阵（129 KiB 路由+hint、4 MiB+ downscale 文案无 hint、超限文本不变、preview_file 同闸）；oversized 分支由该单测矩阵直接驱动 FileRuntime 钉扎，pty 冒烟的 READIMAGE 剧本保留 77 B 小图路径（两条路径共用 image_gate 同一入口，E2E 不重复覆盖大文件以免拖慢冒烟）。
+
 **范围界定**：仅 TUI（CLI `ask` 一次性进程无暂存生命周期）；仅 `read_file`/`preview_file` 的**图片**拒绝（非图像二进制无 hint）；027 M2 降级 route 下照常暂存（历史保图纪律不变，发送时自动 strip 标记行照走）。
 
 ## 6. 异常与安全
@@ -140,7 +148,7 @@ Provider 把中性 side field 映射为 OpenAI 多模态 parts：`content` → `
 - **D4（修复）**：`TurnOptions::image_session_bytes` 是无人赋值的死参数 → 删除，字节预算固定为 `kMaxImageSessionBytes` 常量并在 loop.hpp 注释写明"这是存储协议决策，不是回合选项"；顺带清零 image.cpp 的 tidy 新增告警、格式化新代码块、拆开混入的 models.dev 数据刷新（提交卫生，见交付说明）。
 - **D5（不做，记录）**：非 vision 模型无门禁（§2）；`kImageTokenEstimate`=1400 是粗估常数，各网关真实计费形状不同；6 MiB 图片 + 长转录仍可触发保存拒绝（D3 把它变成显式错误而非不可读档，进一步的用户侧瘦身工具未建）。2026-12-29 六家附件调研（[file-attachment-survey](../references/file-attachment-survey.md)）给出零依赖可落地的替代模式：请求侧按 400 错误模式 strip（历史保图，Codewhale/opencode 式），已列为该缺口的首选后续输入。027 M1（2026-12-29）已落地其中的静态判断一半：快照第 5 列 vision 三态 + CLI/TUI advisory 警告（不做门禁）；400 模式识别与请求侧 strip 已由 027 M2 落地（同 session 内能力 400→strip 重试+会话级降级 flag+历史保图），见 [027](027-vision-capability.md) §5.2。
 - **D6（不做，记录）**：`/compact` 摘要区不清图片 payload（§6）；`MINI_AGENT_IMAGE_KEEP_TURNS` 仅 env/config，TUI 无 `/image keep` 即时开关（config 文件编辑可用）。
-- **D7（2026-12-29 补充，维护者批准）**：新增 §4.5 auto-attach——文件工具图片拒绝的 hint 经 ToolResult→ToolRound 桥接至主线程自动暂存；D2 归还语义由「替换」改为「合并去重」以兼容回合中途 auto-attach；config 增 `image_auto_attach`（默认 true，仅 false 落盘）。同意模型红线：只暂存、不发送、不写 composer。
+- **D7（2026-12-29 补充，维护者批准）**：新增 §4.5 auto-attach——文件工具图片拒绝的 hint 经 ToolResult→ToolRound 桥接至主线程自动暂存；D2 归还语义由「替换」改为「合并去重」以兼容回合中途 auto-attach；config 增 `image_auto_attach`（默认 true，仅 false 落盘）。同意模型红线：只暂存、不发送、不写 composer。**2026-12-30 实测补修**：>64 KiB 图片曾绕过 hint（too-large 先行），现按 §4.5"超 64 KiB 入口修正"处理——图片在 4 MiB 附件预算内一律路由到 hint。
 
 ## 最终核对
 
