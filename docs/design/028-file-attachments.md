@@ -31,7 +31,7 @@
 非目标（明确不做）：
 
 - **PDF/Office 原生附件**：无跨网关公共子集（026 §2 同判定；Claude Code 的 documents 通道是 Anthropic 私有）。转文本（`pdftotext`）后走本通道，或维持"路径 + read_file"。
-- **`@path` 语法糖**（从提示词正文里解析 `@file`）：与 git 引用/邮箱/表意符号冲突，pi 用位置参数前缀也仅限 CLI；本期只做显式旗标/命令，Q1 征询。
+- **正文内就地引用（`@path` 混在句子中间展开）**：维护者 2026-12-29 定夺不做"一条消息内嵌文件"——附件语义保持两段式（先暂存、后随消息发送），正文永远不含展开块。`@file` 形态仅作为**独立参数 token**存在（见 §4.4 CLI `@PATH`，pi 同形态），不是正文语法。
 - 目录递归附件、glob 展开、行号切片参数（`file:10-40` 语法）：后置。
 - 新 session/存储格式：内联即正文，刻意零格式变化（对比图片才需要 schema 3）。
 - 工具结果带文件：Tool content 契约不变（026 §2）。
@@ -81,7 +81,8 @@ resolve_within_workspace → 常规文件 → 限长读取（cap+1 即停，复�
 ### 4.4 入口与生命周期
 
 - CLI：`ask --file PATH`（可重复、`=`写法同 `--image`）；`--file` 与 `--image` 可混用，各自预算独立计数；加载时机与 `--image` 同（`--cwd` 生效后、网络前）；stderr 回显摘要行（`[file] path · text · 42 KiB (truncated)`），stdout 管道契约不变。
-- TUI：`/file <path>` 与 `/image` 同构——暂存到下一条消息、`/file clear`、回合消耗、失败/中断归还（026 D2 规则对文本附件同样成立：失败回合不该吞掉暂存）、会话切换清空。注册 `/file` 进 kCommands（Tab 补全）+ `/help` 行。
+- **CLI `@PATH` 位置参数（维护者 2026-12-29 采纳，pi 同形态）**：`ask` 的位置参数扫描中，**整 token 以 `@` 开头**者按附件处理——`@x.md` 等价 `--file x.md`，`@` 前缀本身不再区分类型（图片/文本由内容嗅探分流，与 `--file` 同一 `load_file_attachment` 规则），其余位置参数照旧组成问题文本。`mini-agent ask @a.md @shot.png "看这两个"` 即一行完成。歧义边界：仅识别**独立 token 的前导 `@`**，不解析问题文本内部的 `@`（`user@example.com`、`@TODO` 出现在句子中一律是文字）；`@-` 与孤立 `@` 视为非法并报错。stdin 模式（`ask -`）不启用 `@` 扫描（正文来自管道）。
+- TUI：`/file <path>` 与 `/image` 同构——暂存到下一条消息、`/file clear`、回合消耗、失败/中断归还（026 D2 规则对文本附件同样成立：失败回合不该吞掉暂存）、会话切换清空。注册 `/file` 进 kCommands（Tab 补全）+ `/help` 行。TUI 输入行**不做** `@` 前缀（保持"正文即字面"心智；快速引用走侧栏 `i` 插入路径 + `/file`）。
 - 预算超限当场拒绝并列出全部问题（026 批量 fail-closed 同纪律）。
 
 ### 4.5 与既有机制的关系
@@ -157,7 +158,7 @@ void attach_files(Message* message, std::vector<FileAttachment> attachments);
 
 ## 10. 待批复问题
 
-- **Q1 `@path` 语法糖**：是否同时支持在提示词里 `@相对路径` 自动展开（pi CLI 形态）？草案倾向**不做**（歧义面大），仅 `--file`/`/file`。
+- **Q1 `@path`（已批复 2026-12-29）**：正文内就地引用**不做**；CLI 独立 token 的 `@PATH` 前缀**采纳**（= `--file`，内容嗅探分流）。见 §2 非目标与 §4.4。
 - **Q2 预算数值**：64 KiB/文件、8 文件、256 KiB/回合为 AI 默认，需批复（与 read_limit_bytes 联动）。
 - **Q3 空文件**：跳过（pi 行为，本草案采纳）还是报错？
 - **Q4 TUI 命令名**：`/file`（本草案）还是把 `/image`+`/file` 合并为 `/attach <path>` 自动分流（更少命令、但破坏既有 /image 肌肉记忆与冒烟断言）？
