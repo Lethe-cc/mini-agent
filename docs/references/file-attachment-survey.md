@@ -143,7 +143,7 @@ crates/engine/src/image_attach.rs 模块注释是完整的设计陈述，两点�
 
 **给后续设计的四条输入**（按依赖成本排序）：
 
-1. **零依赖可做**：请求侧能力降级。models.dev 快照自 027 M1（2026-12-29）起已带 vision 三态列，静态 advisory 警告已落地（CLI/TUI，不做门禁）；请求侧降级仍按 provider 400 错误模式识别（015 已有溢出模式集的先例）——首轮撞"does not support image"后，**本会话后续请求 strip 图片并保留历史**（Codewhale 模式），错误文案学 opencode 指令模型"转告用户"。列为 027 M2 规划。
+1. **零依赖可做**：请求侧能力降级。models.dev 快照自 027 M1（2026-12-29）起已带 vision 三态列，静态 advisory 警告已落地（CLI/TUI，不做门禁）；请求侧降级仍按 provider 400 错误模式识别（015 已有溢出模式集的先例）——首轮撞"does not support image"后，**本会话后续请求 strip 图片并保留历史**（Codewhale 模式），错误文案学 opencode 指令模型"转告用户"。**已实现（027 M2，2026-12-29）**：`vision_rejection_message` 窄模式集 + 同请求 strip 重试 + 会话级 flag（/model、/provider 复位）+ 历史保图，见 [027](../design/027-vision-capability.md) §5.2。
 2. **零依赖可做**：pi 式 `@file` 文本内联（CLI 参数或 `/file` 暂存），给"把文件附件给 LLM"补一条显式通道，边界沿用 ADR 007 + `looks_binary` 拒绝。[合并] 注意 pi 的 TUI"路径 + read 工具"与 CLI"文本内联"是两种形态，选定其一就要声明读取时机与失败表现；opencode 新版的 URI 分类（§2.2）可作远程化时的边界参照。
 3. **中等成本**：`prune_images` 的裁剪点引入 opencode 式 trigger/target 滞后，换取 prompt cache 前缀稳定（网关计费差异可见）。
 4. **需 ADR（违反零依赖默认）**：resize/转码需要像素库（image crate/photon 级），六家证明这是"大图不可用"痛点的唯一根治；若做，预算常数直接抄最严 provider（Anthropic 5 MiB/格式集）+ Codewhale 的"分层入口预算"。

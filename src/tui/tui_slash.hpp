@@ -944,8 +944,17 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
             // the catalog lists the model as text-only. Misses stay silent
             // (026 §9 D5); staging itself is never refused by the catalog.
             if (staged_any) {
-                if (const auto limits = mini_agent::lookup_models_dev(S.config.current.base_url,
-                                                                      S.config.current.model)) {
+                // 027 M2 first: the route PROVED it rejects images (live
+                // flag, reset by select_model) -- stronger evidence than the
+                // catalog, and it changes what the next request carries, so
+                // it takes the row over the M1 advisory.
+                if (S.images_unsupported.load(std::memory_order_relaxed)) {
+                    S.screen.commit(tint(colors_enabled(), "2",
+                                         "[hint] current model rejected image content earlier · "
+                                         "sent as text markers only · /model switch to a "
+                                         "vision model and the stored images go again"));
+                } else if (const auto limits = mini_agent::lookup_models_dev(
+                               S.config.current.base_url, S.config.current.model)) {
                     const auto warn = mini_agent::image_capability_warning(S.config.current.model,
                                                                            limits->vision);
                     if (!warn.empty())

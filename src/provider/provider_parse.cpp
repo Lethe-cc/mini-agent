@@ -50,6 +50,34 @@ bool context_overflow_message(std::string_view text) {
     return false;
 }
 
+bool vision_rejection_message(std::string_view text) {
+    // 027 M2 (design 027 §5.2): narrow, image-specific patterns. Deliberately
+    // NOT matching bare "image" or "multimodal" alone -- overflow/other 400s
+    // mention "image" too, and a false positive would silently degrade a
+    // capable route. Wording sampled from live gateway families (OpenAI
+    // compat, vLLM, DashScope) and the models.dev/Claude ecosystem:
+    std::string lower(text);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+        return static_cast<char>((c >= 'A' && c <= 'Z') ? c + 32 : c);
+    });
+    static constexpr std::string_view kPatterns[] = {
+        "does not support image",     "do not support image",
+        "not support images",         "unsupported image",
+        "invalid 'image_url'",        "invalid `image_url`",
+        "unexpected image",           "unexpected message content type: image",
+        "only support text",          "only supports text",
+        "input modalities",
+        "image input is not support", // "image input is not supported (by|for) ..." family
+        "vision is not supported",    "does not support vision",
+        "no image support",
+    };
+    for (const auto pattern : kPatterns) {
+        if (lower.find(pattern) != std::string::npos)
+            return true;
+    }
+    return false;
+}
+
 std::optional<std::vector<std::string>> parse_models_json(std::string_view body,
                                                           std::string* error) {
     auto parsed = nlohmann::json::parse(body, nullptr, false);

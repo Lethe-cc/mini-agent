@@ -66,6 +66,17 @@ struct ProviderConfig {
     // (nothing delivered to the caller yet), so streaming/abort/rollback
     // semantics are untouched. Env knob: MINI_AGENT_RETRIES.
     int max_retries = 2;
+    // 027 M2 (design 027 §5.2): optional session-scoped "this route rejects
+    // image parts" flag, same shape as reasoning_live (owner resets it on
+    // model/profile switch; lifetime must cover the completion calls). When
+    // set, request bodies drop image_url blocks (text markers stay, stored
+    // history keeps the payloads -- request-side degradation only, the
+    // Codewhale pattern). complete_chat SETS it the first time a request
+    // that actually carried images draws a matching 400, then retries that
+    // same request once stripped (without consuming the 014 budget). Null =
+    // per-call degradation only (a matched 400 still strips + retries once
+    // within this call, nothing persists across calls).
+    std::atomic<bool>* images_unsupported = nullptr;
     // 014: optional retry notification (attempt is 1-based, http_status is
     // 0 for network errors, wait_ms is the backoff about to be slept).
     // Called synchronously on the calling thread; must not throw. Wired
@@ -195,7 +206,7 @@ class Provider {
 std::string preview_chat_request_body(const Chat& chat, const std::string& model,
                                       const std::string& tools_json,
                                       const std::string& reasoning_effort = {},
-                                      bool include_usage = false);
+                                      bool include_usage = false, bool strip_images = false);
 
 // v4 (design 010): character-class token estimate, the no-usage fallback
 // for the context reading. ASCII words ~4 chars/token, CJK codepoints
@@ -243,6 +254,14 @@ int retry_wait_ms(int retry_index, int retry_after_s);
 // DashScope families); unrecognized text yields false -- never a guess.
 // Callers pair it with HTTP 400 to render the /compact hint.
 bool context_overflow_message(std::string_view text);
+
+// 027 M2: does this gateway error text indicate the ROUTE rejects image
+// content parts? Narrow case-insensitive pattern set, same philosophy as
+// context_overflow_message (error wording is not a contract; unrecognized
+// text yields false, never a guess). Callers pair it with HTTP 400 AND the
+// fact that the failed request actually carried image parts, then strip
+// images from this session's later requests (design 027 §5.2).
+bool vision_rejection_message(std::string_view text);
 
 // OpenAI-compatible Chat Completions (POST {base_url}/chat/completions,
 // stream=true, SSE). Protocol shape is a MUST-VERIFY fact against the

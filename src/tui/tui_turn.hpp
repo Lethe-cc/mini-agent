@@ -48,6 +48,12 @@ struct TurnState {
     std::atomic<bool> turn_done{false};
     TurnResult result;
     std::atomic<bool> reasoning_live{false};
+    // 027 M2 (design 027 §5.2): session-scoped "this route rejects image
+    // parts", set by the provider after a matched 400; later turns keep
+    // sending text markers only. Owner = main thread (reset on model or
+    // provider switch, same reset point as reasoning readings); worker
+    // writes via the ProviderConfig pointer while its turn runs.
+    std::atomic<bool> images_unsupported{false};
     std::atomic<bool> approval_abort{false};
     std::set<std::string> session_allowed_tools;
     std::mutex session_allowed_mutex;

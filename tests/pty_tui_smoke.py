@@ -36,6 +36,9 @@ class Handler(BaseHTTPRequestHandler):
     # Class attribute so the v6 multi-provider section can run a second
     # instance demanding its OWN key (per-profile auth must be provable).
     KEY = "pty-smoke-key"
+    # 027 M2: cumulative capability-400 count (proves the client stopped
+    # re-sending images after the first rejection: r1 stays 1 across turns).
+    vr_rejects = 0
 
     def do_GET(self):
         # Model listing for the /provider auto-list and the /models command.
@@ -97,6 +100,38 @@ class Handler(BaseHTTPRequestHandler):
         # exactly what "the image survives into the next turn" asserts.
         image_count = sum(flatten(m.get("content", ""))[1]
                           for m in req_msgs if m.get("role") == "user")
+        # 027 M2: a route that rejects image parts. The first
+        # image-carrying request draws a capability-shaped 400; the client
+        # must retry the SAME turn stripped (markers stay, image_url blocks
+        # gone) and keep the session stripped afterwards. Replies echo the
+        # received image count, so an assertion on "VDEGRADED 0" proves the
+        # degraded rounds really carried zero parts.
+        if last_user.startswith("VISIONREJECT"):
+            if image_count:
+                Handler.vr_rejects += 1
+                resp = json.dumps({"error": {
+                    "message": "The model smoke does not support image input"}}).encode()
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for chunk in (
+                # m1: the [image] marker line survived stripping (the model
+                # is told); r<n>: cumulative 400s (a later turn staying at
+                # r1 proves the session flag, not a per-turn re-probe).
+                {"choices": [{"delta": {"content": f"VDEGRADED {image_count} "
+                                                 f"m{int('[image]' in last_user)} "
+                                                 f"r{Handler.vr_rejects} "}}]},
+                {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            ):
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         # 015 (design 015): overflow-shaped 400 with a JSON error body
         # (not SSE) -- the client must surface the message and the hint.
         if last_user.startswith("OVERFLOW"):
@@ -1678,6 +1713,63 @@ def main():
     expect("images_dropped" in ilog or "turn " in ilog,
            "026 turn log carries the image prune counter field")
     subprocess.run(["rm", "-rf", img_root], check=False)
+
+    # 027 M2 (design 027 §5.2): request-side vision degradation. Own
+    # session/workspace so the stored session file carries exactly the
+    # VDEGRADED turns (the payload-in-history assertion below counts on it).
+    # The mock 400s the FIRST image-carrying request and accepts only
+    # part-free ones afterwards: the turn must still complete (strip+retry),
+    # the session keeps its payloads, and no later request re-adds them.
+    vr_root = "/tmp/mini_agent_pty_smoke_vr"
+    subprocess.run(["rm", "-rf", vr_root], check=False)
+    os.makedirs(vr_root + "/cfg", 0o700)
+    vr_ws = vr_root + "/ws"
+    os.makedirs(vr_ws, 0o700)
+    write_png(vr_ws + "/vr.png")
+    vr_env = dict(env,
+                  MINI_AGENT_CONFIG=vr_root + "/cfg/config.json",
+                  MINI_AGENT_SESSION_DIR=vr_root + "/sess",
+                  MINI_AGENT_LOG=vr_root + "/agent.log",
+                  MINI_AGENT_RETRIES="0")
+    vpid, vfd = pty.fork()
+    if vpid == 0:
+        os.execve(os.path.abspath(binary), [binary, "run", "--new", "--cwd", vr_ws], vr_env)
+    set_pty_size(vfd, 24, 80)
+    read_all(vfd, 0.8)
+
+    stage_vr = strip_csi(read_after(vfd, b"/image vr.png\r", 1.0))
+    expect("[ok] [image] vr.png" in stage_vr, "027 M2: image staged for the reject probe")
+    first_vr = strip_csi(read_after(vfd, b"VISIONREJECT describe this\r", 6.0))
+    expect("VDEGRADED 0 m1 r1" in first_vr,
+           "027 M2: the 400-carrying turn completes via the stripped retry")
+    expect("m1" in first_vr.split("VDEGRADED")[1][:12],
+           "027 M2: stripped body keeps the [image] marker text on the wire")
+    expect("rejected image content" in first_vr and "/model" in first_vr,
+           "027 M2: the one-time degraded hint names the cause and the way back")
+    expect("HTTP status 400" not in first_vr,
+           "027 M2: the capability 400 never reaches the user (recovered inline)")
+    follow_vr = strip_csi(read_after(vfd, b"VISIONREJECT and the colors?\r", 6.0))
+    expect("VDEGRADED 0 m0 r1" in follow_vr and "r2" not in follow_vr,
+           "027 M2: later turns stay stripped (session flag, no re-probe)")
+    expect("rejected image content" not in follow_vr,
+           "027 M2: the hint fires once, not every turn")
+    re_stage = strip_csi(read_after(vfd, b"/image vr.png\r", 1.5))
+    expect("staged" in re_stage and "text markers only" in re_stage,
+           "027 M2: /image says the degraded route sends markers only")
+    expect("/model" in re_stage, "027 M2: the /image hint names the way back")
+    os.write(vfd, b"\x03\x03")
+    read_all(vfd, 2.0)
+    _, vstatus = os.waitpid(vpid, 0)
+    expect(os.WEXITSTATUS(vstatus) == 0, "027 M2: degraded session exits clean")
+
+    vr_files = glob.glob(vr_root + "/sess/*.json")
+    vr_text = open(vr_files[0]).read() if vr_files else ""
+    vr_payload = _b64.b64encode(open(vr_ws + "/vr.png", "rb").read()).decode()
+    expect('"images"' in vr_text and vr_payload in vr_text,
+           "027 M2: the STRIPPED route still stores the payload (history keeps images)")
+    vr_log = open(vr_root + "/agent.log").read() if os.path.exists(vr_root + "/agent.log") else ""
+    expect("vision_degraded" in vr_log, "027 M2: the degradation event is logged (metadata)")
+    subprocess.run(["rm", "-rf", vr_root], check=False)
 
     config_dir.cleanup()
     return 1 if failures else 0

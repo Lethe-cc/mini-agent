@@ -1620,6 +1620,70 @@ void test_max_tool_rounds() {
     check(every_request_had_tools, "unlimited: no tools-stripped closing round is ever injected");
 }
 
+// 027 M2: request-side vision degradation. Pattern matcher (015 philosophy)
+// + the stripped wire shape. The retry/flag plumbing itself runs against the
+// python mock E2E (pty smoke VISIONREJECT section) -- a real HTTP round trip
+// is the only way to exercise complete_chat.
+void test_027_vision_rejection() {
+    using namespace mini_agent;
+
+    // matches: the sampled "route cannot see images" families
+    check(vision_rejection_message("The model gpt-x does not support image input"),
+          "reject: does not support image");
+    check(vision_rejection_message("This model does not support images"), "reject: plural form");
+    check(vision_rejection_message("Unsupported image content type in messages[0]"),
+          "reject: unsupported image");
+    check(vision_rejection_message("invalid 'image_url' type: expected string"),
+          "reject: invalid image_url");
+    check(vision_rejection_message("Model only supports text input"), "reject: only supports text");
+    check(vision_rejection_message("Unexpected message content type: image"),
+          "reject: unexpected content type");
+    check(vision_rejection_message("this endpoint has no image support"),
+          "reject: no image support");
+    check(vision_rejection_message("Requested input modalities not available"),
+          "reject: input modalities");
+    check(vision_rejection_message("vision is not supported by this deployment"),
+          "reject: vision phrasing");
+    check(vision_rejection_message("HTTP status 400: DOEs NOT SUPPORT IMAGE"),
+          "reject: case-insensitive");
+    // non-matches: adjacent 400 families must NOT degrade a capable route
+    check(!vision_rejection_message("This model's maximum context length is 8192 tokens"),
+          "reject: overflow is not a vision rejection");
+    check(!vision_rejection_message("image exceeds 8 MB limit"),
+          "reject: size rejection is not a capability rejection");
+    check(!vision_rejection_message("invalid api key"), "reject: unrelated 400");
+    check(!vision_rejection_message("model not found"), "reject: missing model");
+    check(!vision_rejection_message(""), "reject: empty text");
+
+    // wire shape: stripped body keeps the text (marker lines included),
+    // drops the parts array AND the neutral field; text-only chats are
+    // byte-identical under either flag (the 026 regression hook survives).
+    Chat plain;
+    plain.add(Message{Role::User, "hi", std::nullopt, {}});
+    check(preview_chat_request_body(plain, "m", "", {}, false, true) ==
+              preview_chat_request_body(plain, "m", "", {}, false, false),
+          "reject: strip flag is inert for text-only chats");
+    Chat imaged;
+    Message user;
+    user.role = Role::User;
+    user.content = "look\n[image] shot.png · png · 12 B";
+    ImagePart part;
+    part.media_type = "image/png";
+    part.data_b64 = base64_encode("0123456789ab");
+    user.images.push_back(part);
+    imaged.add(std::move(user));
+    const auto full = preview_chat_request_body(imaged, "m", "", {}, false, false);
+    check(full.find("image_url") != std::string::npos, "reject: normal body carries the image");
+    const auto stripped = preview_chat_request_body(imaged, "m", "", {}, false, true);
+    check(stripped.find("image_url") == std::string::npos &&
+              stripped.find("\"images\"") == std::string::npos,
+          "reject: stripped body carries no image blocks and no side field");
+    check(stripped.find("look\\n[image] shot.png") != std::string::npos,
+          "reject: stripped body keeps the text markers (model still knows)");
+    check(stripped.find("\"content\":\"look") != std::string::npos,
+          "reject: stripped content returns to the plain-string shape");
+}
+
 void test_tool_rounds_config() {
     // 2026-12-29: default 128 (old 8), -1 = unlimited sentinel, round trip.
     using namespace mini_agent;
@@ -4363,6 +4427,7 @@ int main() {
     test_git_tools();
     test_image_input();
     test_027_vision_capability();
+    test_027_vision_rejection();
     if (failures) {
         std::cerr << failures << " check(s) failed\n";
         return EXIT_FAILURE;

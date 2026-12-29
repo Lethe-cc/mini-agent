@@ -71,6 +71,7 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
     auto& turn_done = S.turn_done;
     auto& result = S.result;
     auto& reasoning_live = S.reasoning_live;
+    auto& images_unsupported = S.images_unsupported; // 027 M2
     auto& approval_abort = S.approval_abort;
     auto& session_allowed_tools = S.session_allowed_tools;
     auto& session_allowed_mutex = S.session_allowed_mutex;
@@ -92,6 +93,9 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
     // and cleared by it (also cleared on a session switch). Payloads live in
     // memory only until run_turn commits them into the history.
     std::vector<mini_agent::ImageAttachment> pending_images;
+    // 027 M2: the degraded-route hint shows once per route (re-armed when
+    // images_unsupported resets on a model/profile switch).
+    bool vision_notice_shown = false;
     // Single-line ↑/↓ history (2026-11-01 arrow-key request): hist_pos ==
     // history.size() means the draft slot (what the user is typing now).
     // Seeded from the restored session so --session resumes recall too.
@@ -286,6 +290,9 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
         auth = auth_probes[config.current.name]; // default-constructed on first sight
         model_caps.clear();
         reset_usage_readings();
+        // 027 M2: the degradation flag belongs to the route too.
+        images_unsupported.store(false, std::memory_order_relaxed);
+        vision_notice_shown = false;
     };
     auto turn_start = steady_now();
     auto last_ctrl_c = std::chrono::steady_clock::time_point{};
@@ -804,6 +811,11 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                 ? std::optional<std::string>()
                 : std::optional<std::string>(config.current.name);
         reset_usage_readings(); // v4: window/counts belong to the old model
+        // 027 M2: capability belongs to the ROUTE, not the session -- a new
+        // model/profile gets a fresh probe. Stored history keeps its image
+        // payloads, so the next turn re-presents them to the new route.
+        images_unsupported.store(false, std::memory_order_relaxed);
+        vision_notice_shown = false;
         if (source == std::string_view("menu"))
             save_and_report(); // menu keeps the legacy quiet save
         else
@@ -920,6 +932,7 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
         decltype(turn_done)& turn_done;
         decltype(result)& result;
         decltype(reasoning_live)& reasoning_live;
+        decltype(images_unsupported)& images_unsupported; // 027 M2
         decltype(approval_abort)& approval_abort;
         decltype(session_allowed_tools)& session_allowed_tools;
         decltype(session_allowed_mutex)& session_allowed_mutex;
@@ -1023,6 +1036,7 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                 turn_done,
                 result,
                 reasoning_live,
+                images_unsupported,
                 approval_abort,
                 session_allowed_tools,
                 session_allowed_mutex,
@@ -1352,6 +1366,20 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                                            std::to_string(config.max_tool_rounds) +
                                            " rounds) · send another message to keep going · " +
                                            "raise max_tool_rounds in config.json"));
+                }
+                // 027 M2: one-time notice when this session discovered the
+                // route rejects image parts (the provider already retried
+                // the stripped request; the reply above came through). Read
+                // post-join on the main thread; re-arms on model/profile
+                // switch where the flag resets.
+                if (images_unsupported.load(std::memory_order_relaxed) && !vision_notice_shown) {
+                    vision_notice_shown = true;
+                    screen.commit(tint(colors_enabled(), "2",
+                                       "[hint] this model rejected image content · later "
+                                       "messages send the text markers only · stored "
+                                       "history keeps the images (switch models with "
+                                       "/model to retry them)"));
+                    logger->event("vision_degraded", {{"scope", "session"}});
                 }
                 // 026: the model saw every image this turn; say so when an
                 // older payload left the stored history (never silently).

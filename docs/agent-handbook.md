@@ -68,6 +68,9 @@ pty 支持 `--grep <标签>` 只门禁匹配断言；等待已自适应（勿改
 - **成功才提交的副作用（026）**：`run_turn` 失败/中断时存储历史不动，但 `TurnOptions.images` 的消耗发生在 `start_turn`——失败路径必须把暂存交还 UI（`TurnResult::images_returned`），否则 ↑ 召回重发会静默丢图。同理任何"提交边界才生效"的新副作用都要想清楚失败回滚。
 - **写前读回上限（026）**：`kMaxFileBytes` 是加载硬上限——任何让 session 变大的新特性都要在 `save`/`save_backup` 写前对照，否则产出自己读不回来的档；图片预算（6 MiB）与它之间的余量会被长转录吃掉。
 - **TUI 行宽截断**：80 列终端下 `screen.commit` 长行会被截，错误文案要把**结论和出路放在前 ~75 列内**（026 stage-fit 文案第一版因此挂过 pty 断言）。
+- **400 错误体的流式前语义（027 M2）**：capability 类 400 必然发生在任何 SSE 交付前（状态行先于 body），所以请求内 strip 重试不可能重复可见文本——这是 014 "流已开始门禁"同族不变量。误判方向要算清：把溢出 400 当能力拒绝 = 能看图的路由静默丢图（严重）；漏识别 = 400 照旧呈现（安全）。模式集宁窄勿宽，新措辞必须带反例断言。
+- **内嵌 mock 手写 SSE 分支必发头**：pty 冒烟里给 Handler 加早退分支时，`send_response(200)+Content-Type+end_headers` 一行不能省——裸 `data:` 行会被 curl 判成 HTTP/0.9 直接报 network error，症状看起来像产品 bug（027 M2 首轮 4 断言红即此因）。
+- **ProviderConfig 的原子 flag 别名纪律（027）**：`images_unsupported` 与 `reasoning_live` 同族——owner（主线程）复位、worker 只写、生命周期覆盖调用。复位点必须成对更新（select_model + switch_active_profile + 一次性提示标志），漏一个 route 就永远粘在降级态。
 
 ## 6. 当前状态与剩余工作
 

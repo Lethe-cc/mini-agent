@@ -197,7 +197,8 @@ void debug_dump_aux(const std::string& path, std::string_view tag, std::string_v
 } // namespace
 
 std::string request_body(const Chat& chat, const std::string& model, const std::string& tools_json,
-                         const std::string& reasoning_effort = {}, bool include_usage = false) {
+                         const std::string& reasoning_effort = {}, bool include_usage = false,
+                         bool strip_images = false) {
     nlohmann::json root;
     root["model"] = model;
     root["stream"] = true;
@@ -225,6 +226,14 @@ std::string request_body(const Chat& chat, const std::string& model, const std::
         auto images_it = message.find("images");
         if (images_it == message.end() || !images_it->is_array() || images_it->empty())
             continue;
+        // 027 M2: degraded route -- keep the text (attach_images already
+        // mirrored the [image] marker lines, so the model still knows an
+        // image was said to be there) and drop only the image_url blocks.
+        // Storage is untouched: this lives entirely on the wire side.
+        if (strip_images) {
+            message.erase("images");
+            continue;
+        }
         nlohmann::json blocks = nlohmann::json::array();
         const std::string text = message.value("content", std::string());
         if (!text.empty())
@@ -476,10 +485,10 @@ class ToolCallAccumulator {
 // byte-identical after the v2 merge. Not part of any public interface.
 std::string preview_chat_request_body(const Chat& chat, const std::string& model,
                                       const std::string& tools_json,
-                                      const std::string& reasoning_effort, bool include_usage) {
-    return request_body(chat, model, tools_json, reasoning_effort, include_usage);
+                                      const std::string& reasoning_effort, bool include_usage,
+                                      bool strip_images) {
+    return request_body(chat, model, tools_json, reasoning_effort, include_usage, strip_images);
 }
-
 
 int retry_wait_ms(int retry_index, int retry_after_s) {
     if (retry_after_s > 30)
@@ -564,8 +573,6 @@ OpenAiProvider::complete_chat(const Chat& chat, const std::string& tools_json,
     std::string endpoint = trimmed == std::string::npos ? url : url.substr(0, trimmed + 1);
     endpoint += "/chat/completions";
 
-    const std::string body = request_body(chat, config_.model, tools_json, config_.reasoning_effort,
-                                          /*include_usage = */ true);
     const std::string auth = "Authorization: Bearer " + config_.api_key;
     const std::string type = "Content-Type: application/json";
     const std::string accept = "Accept: text/event-stream";
@@ -577,9 +584,34 @@ OpenAiProvider::complete_chat(const Chat& chat, const std::string& tools_json,
     const int max_retries = std::clamp(config_.max_retries, 0, 5);
     bool stream_started = false;
     RetryAfterCtx retry_after;
+    // 027 M2 (design 027 §5.2): request-side vision degradation. The body
+    // builds per attempt because a matched "route rejects images" 400
+    // retries the SAME request with image_url blocks stripped (nothing was
+    // streamed yet, so the retry duplicates no visible text -- same
+    // invariant that makes the 014 loop safe). A session-scoped live flag
+    // (config_.images_unsupported) skips re-probing later rounds/turns; a
+    // matched degraded 400 sets it. Text-only histories build byte-
+    // identical bodies regardless (the strip flag is ignored when the chat
+    // carries no images), and 0 == "no images anywhere" skips the flag
+    // read entirely.
+    const bool any_images = [&chat] {
+        for (const auto& message : chat.messages())
+            if (!message.images.empty())
+                return true;
+        return false;
+    }();
+    bool strip_images = any_images && config_.images_unsupported &&
+                        config_.images_unsupported->load(std::memory_order_relaxed);
+    const auto vision_rejected = [](const ProviderError& e) {
+        return e.kind() == ProviderErrorKind::HttpStatus && e.http_status() == 400 &&
+               vision_rejection_message(e.what());
+    };
     auto attempt_once = [&]() -> CompletionResult {
         stream_started = false;
         retry_after.seconds = 0;
+        const std::string body =
+            request_body(chat, config_.model, tools_json, config_.reasoning_effort,
+                         /*include_usage = */ true, strip_images);
         struct curl_slist* headers = nullptr;
         headers = ::curl_slist_append(headers, auth.c_str());
         headers = ::curl_slist_append(headers, type.c_str());
@@ -797,6 +829,21 @@ OpenAiProvider::complete_chat(const Chat& chat, const std::string& tools_json,
         try {
             return attempt_once();
         } catch (const ProviderError& e) {
+            // 027 M2: matched image-rejection 400 on a request that DID
+            // carry images and was NOT already stripped -> set the live
+            // flag and retry this one request degraded. One-shot per call
+            // (strip_images makes the branch unreachable afterwards), no
+            // backoff, and it does NOT consume the 014 transient budget:
+            // the stripped body is a materially different request, not a
+            // resend of a transient failure.
+            if (!strip_images && any_images && !stream_started && vision_rejected(e) &&
+                !should_abort()) {
+                strip_images = true;
+                if (config_.images_unsupported)
+                    config_.images_unsupported->store(true, std::memory_order_relaxed);
+                --attempt; // the degraded resend must not eat one 014 slot
+                continue;
+            }
             if (stream_started || attempt >= max_retries ||
                 !retryable_provider_error(e.kind(), e.http_status()) || should_abort()) {
                 throw;

@@ -135,6 +135,9 @@ SCRIPTS = {
 
 
 class Handler(BaseHTTPRequestHandler):
+    # 027 M2: cumulative capability-400 count for degraded-reply echoes.
+    vr_rejects = 0
+
     def do_GET(self):
         # Model listing endpoint (mini-agent /models and the TUI auto-list).
         if not self.path.rstrip("/").endswith("/models"):
@@ -213,6 +216,29 @@ class Handler(BaseHTTPRequestHandler):
             if m.get("role") == "user":
                 last_user, image_count = flatten(m.get("content", ""))
                 break
+        # 027 M2: image-rejecting route for the CLI ask E2E. First
+        # image-carrying request draws a capability-shaped 400; only the
+        # stripped retry (0 parts) is accepted, so a reply proves the
+        # in-process flag + retry path end to end.
+        if last_user.startswith("VISIONREJECT"):
+            if image_count:
+                resp = json.dumps({"error": {
+                    "message": "The model mock does not support image input"}}).encode()
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+            seq = [{"choices": [{"delta": {"content": "VDEGRADED"}}]},
+                   {"choices": [{"delta": {}, "finish_reason": "stop"}]}]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for chunk in seq:
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         if not self.headers.get("Authorization", "").startswith("Bearer "):
             self.send_error(401)
             return

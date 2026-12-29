@@ -120,7 +120,7 @@ Provider 把中性 side field 映射为 OpenAI 多模态 parts：`content` → `
 - **D2（修复）**：失败/中断回合吞掉暂存图片 + 加载不校验消息角色 → `TurnResult::images_returned` 归还、`chat_from_json` 角色门禁（§6）。
 - **D3（修复）**：`save`/`save_backup` 可写出加载器拒收的文件 → 写前 `kMaxFileBytes` 拒绝（§6）。
 - **D4（修复）**：`TurnOptions::image_session_bytes` 是无人赋值的死参数 → 删除，字节预算固定为 `kMaxImageSessionBytes` 常量并在 loop.hpp 注释写明"这是存储协议决策，不是回合选项"；顺带清零 image.cpp 的 tidy 新增告警、格式化新代码块、拆开混入的 models.dev 数据刷新（提交卫生，见交付说明）。
-- **D5（不做，记录）**：非 vision 模型无门禁（§2）；`kImageTokenEstimate`=1400 是粗估常数，各网关真实计费形状不同；6 MiB 图片 + 长转录仍可触发保存拒绝（D3 把它变成显式错误而非不可读档，进一步的用户侧瘦身工具未建）。2026-12-29 六家附件调研（[file-attachment-survey](../references/file-attachment-survey.md)）给出零依赖可落地的替代模式：请求侧按 400 错误模式 strip（历史保图，Codewhale/opencode 式），已列为该缺口的首选后续输入。027 M1（2026-12-29）已落地其中的静态判断一半：快照第 5 列 vision 三态 + CLI/TUI advisory 警告（不做门禁）；400 模式识别与请求侧 strip 仍为 027 M2 规划，见 [027](027-vision-capability.md)。
+- **D5（不做，记录）**：非 vision 模型无门禁（§2）；`kImageTokenEstimate`=1400 是粗估常数，各网关真实计费形状不同；6 MiB 图片 + 长转录仍可触发保存拒绝（D3 把它变成显式错误而非不可读档，进一步的用户侧瘦身工具未建）。2026-12-29 六家附件调研（[file-attachment-survey](../references/file-attachment-survey.md)）给出零依赖可落地的替代模式：请求侧按 400 错误模式 strip（历史保图，Codewhale/opencode 式），已列为该缺口的首选后续输入。027 M1（2026-12-29）已落地其中的静态判断一半：快照第 5 列 vision 三态 + CLI/TUI advisory 警告（不做门禁）；400 模式识别与请求侧 strip 已由 027 M2 落地（同 session 内能力 400→strip 重试+会话级降级 flag+历史保图），见 [027](027-vision-capability.md) §5.2。
 - **D6（不做，记录）**：`/compact` 摘要区不清图片 payload（§6）；`MINI_AGENT_IMAGE_KEEP_TURNS` 仅 env/config，TUI 无 `/image keep` 即时开关（config 文件编辑可用）。
 
 ## 最终核对

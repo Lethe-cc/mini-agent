@@ -194,7 +194,15 @@ int cmd_ask(int argc, char** argv) {
 
     mini_agent::Logger logger(
         mini_agent::Logger::resolve_path(config).value_or(std::filesystem::path{}));
-    mini_agent::OpenAiProvider provider(provider_with_retry_log(config, logger));
+    // 027 M2: when this ask carries images, the provider may degrade them
+    // request-side after a matched "route rejects images" 400 (design 027
+    // §5.2). One-shot process here, so a flag pointer is enough; the
+    // degraded note lands on stderr after the reply (pipe contract).
+    std::atomic<bool> images_unsupported{false};
+    auto ask_provider_config = provider_with_retry_log(config, logger);
+    if (!image_paths.empty())
+        ask_provider_config.images_unsupported = &images_unsupported;
+    mini_agent::OpenAiProvider provider(std::move(ask_provider_config));
     if (config.migrated_from_v1)
         logger.event(
             "config_migrate",
@@ -380,6 +388,12 @@ int cmd_ask(int argc, char** argv) {
             std::cerr << "note: " << images_pruned
                       << " earlier image payload(s) dropped from the stored "
                          "history (image_keep_turns / session budget)\n";
+        }
+        if (images_unsupported.load(std::memory_order_relaxed)) {
+            std::cerr << "note: this route rejects image content; later requests in "
+                         "this session sent the text markers only (stored history "
+                         "keeps the images)\n";
+            logger.event("vision_degraded", {{"scope", "ask"}});
         }
         if (budget_exhausted) // impossible with -1: no closing round exists
             std::cerr << "note: tool round limit reached (" << config.max_tool_rounds

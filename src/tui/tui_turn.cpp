@@ -16,6 +16,10 @@ void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std
                      std::vector<ImageAttachment> images) {
     auto provider_config = turn_config.to_provider();
     provider_config.reasoning_live = &S.reasoning_live; // v4.11 panel
+    // 027 M2: the live flag lives on TurnState (owner = main thread); the
+    // provider sets it on a matched image-rejection 400 and consults it on
+    // every request body from then on.
+    provider_config.images_unsupported = &S.images_unsupported;
     // 014 (design 014 §5): metadata-only retry notification; never
     // on_delta (reply text/history stay free of retry noise).
     provider_config.on_retry = [&S](int attempt, int http_status, int wait_ms) {

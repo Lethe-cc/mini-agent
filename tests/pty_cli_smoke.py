@@ -72,6 +72,48 @@ class Handler(BaseHTTPRequestHandler):
             msgs = []
         last_user = next((m.get("content", "") for m in reversed(msgs)
                           if m.get("role") == "user"), "")
+        # 027 M2: capability-rejecting route for the ask --image E2E. The
+        # first image-carrying request draws a 400 whose wording matches
+        # vision_rejection_message; only the stripped retry (no parts) is
+        # accepted, so stdout "VDEGRADED" proves the in-process flag +
+        # retry recovered the turn while stderr carries the user note.
+        def flatten(content):
+            if isinstance(content, str):
+                return content, 0
+            if isinstance(content, list):
+                text = "".join(b.get("text", "") for b in content
+                               if isinstance(b, dict) and b.get("type") == "text")
+                images = sum(1 for b in content
+                             if isinstance(b, dict) and b.get("type") == "image_url")
+                return text, images
+            return str(content), 0
+
+        last_flat, image_count = "", 0
+        for m in reversed(msgs):
+            if m.get("role") == "user":
+                last_flat, image_count = flatten(m.get("content", ""))
+                break
+        if last_flat.startswith("VISIONREJECT"):
+            if image_count:
+                resp = json.dumps({"error": {
+                    "message": "The model mock does not support image input"}}).encode()
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            # Echo what the STRIPPED request still carried: the [image]
+            # marker line must survive on the wire (the model is told).
+            tag = "VDEGRADED MARKERS" if "[image]" in last_flat else "VDEGRADED BARE"
+            for chunk in ({"choices": [{"delta": {"content": tag}}]},
+                          {"choices": [{"delta": {}, "finish_reason": "stop"}]}):
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         # 014: transient-failure scripts (before any 200 is sent).
         for prefix, fails, status in (("FLAKY429", 2, 429),
                                       ("FLAKY503", 1, 503),
@@ -353,6 +395,37 @@ def main():
                        capture_output=True, text=True, timeout=30)
     check(r.returncode == 1 and Handler.FLAKY_COUNTS.get("FLAKYOFF") == 1,
           "retry: MINI_AGENT_RETRIES=0 restores fail-fast semantics")
+
+    # ---- 4b. 027 M2: ask --image against an image-rejecting route. The mock
+    # 400s the first image-carrying request and only answers the stripped
+    # retry: stdout must still carry the reply (pipe contract), stderr the
+    # degraded note. Own workspace + session dir so nothing else drifts.
+    vr_dir = tempfile.mkdtemp(prefix="mini-agent-cli-vr-")
+    png = os.path.join(vr_dir, "shot.png")
+    import zlib as _zlib
+    def _chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", _zlib.crc32(kind + data) & 0xffffffff))
+    raw = b"".join(b"\x00" + bytes([(x * 8) % 256 for x in range(8)]) for _ in range(8))
+    with open(png, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n"
+                 + _chunk(b"IHDR", struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0))
+                 + _chunk(b"IDAT", _zlib.compress(raw)) + _chunk(b"IEND", b""))
+    ev = dict(e, MINI_AGENT_SESSION_DIR=os.path.join(vr_dir, "sess"),
+              MINI_AGENT_LOG=os.path.join(vr_dir, "vr.log"),
+              MINI_AGENT_RETRIES="0")
+    r = subprocess.run([binary, "ask", "--cwd", vr_dir, "--image", "shot.png",
+                        "VISIONREJECT look"], env=ev,
+                       capture_output=True, text=True, timeout=30)
+    check(r.returncode == 0 and "VDEGRADED MARKERS" in r.stdout,
+          "027 M2: the rejected turn completes via the stripped retry, "
+          "markers still on the wire")
+    check("rejects image content" in r.stderr, "027 M2: the degraded note lands on stderr")
+    check("HTTP status 400" not in r.stdout and "HTTP status 400" not in r.stderr,
+          "027 M2: the capability 400 is recovered inline (no user-facing error)")
+    check("vision_degraded" in open(os.path.join(vr_dir, "vr.log")).read(),
+          "027 M2: degradation logged as metadata")
+    subprocess.run(["rm", "-rf", vr_dir], check=False)
 
     # ---- 5. 016 session export / prune -----------------------------------
     lc_dir = tempfile.mkdtemp(prefix="mini-agent-cli-lifecycle-")
