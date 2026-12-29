@@ -589,7 +589,8 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
                     slash_recall.push_back(h);
             S.history.clear();
             for (const auto& m : S.session.chat.messages())
-                if (m.role == Role::User && !m.content.empty() && m.content.front() != '/')
+                if (m.role == Role::User && !m.content.empty() && m.content.front() != '/' &&
+                    m.content.rfind(mini_agent::kAutoAttachedMarker, 0) != 0)
                     S.history.push_back(m.content);
             for (auto& h : slash_recall)
                 S.history.push_back(std::move(h));

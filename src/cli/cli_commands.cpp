@@ -360,6 +360,14 @@ int cmd_ask(int argc, char** argv) {
                 if (!body.empty())
                     std::cerr << body << (body.back() == '\n' ? "" : "\n");
             }
+            // 026 D8: mid-turn injection happened -- say so on stderr (same
+            // side-channel discipline as the --image summary lines; stdout
+            // stays reply-only).
+            if (!result.image_auto_summary.empty()) {
+                std::cerr << "[auto] " << result.image_auto_summary
+                          << " attached to this turn (the model can see it now)\n";
+                logger.event("image_auto_attach", {{"scope", "turn"}});
+            }
         };
         logger.event("tools", {{"mode", "ask_cli"}, {"level", tools_mode}});
     }
@@ -377,6 +385,9 @@ int cmd_ask(int argc, char** argv) {
         // payloads at the commit boundary (design 026 §5).
         turn_options.images = images;
         turn_options.image_keep_turns = config.image_keep_turns;
+        // 026 D8: mid-turn injection works in ask too (script-friendly: the
+        // model that tried to read an image gets it inside the same call).
+        turn_options.auto_attach_tool_images = config.image_auto_attach;
         std::size_t images_pruned = 0;
         turn_options.images_pruned_out = &images_pruned;
         mini_agent::run_turn(

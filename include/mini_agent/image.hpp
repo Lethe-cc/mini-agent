@@ -41,6 +41,13 @@ inline constexpr std::size_t kMaxImageSessionBytes = 6u * 1024u * 1024u;
 // (pi counts an image at 4800 chars ~= this many tokens; the reading is
 // marked estimated with `~` wherever it is displayed).
 inline constexpr long long kImageTokenEstimate = 1400;
+// 026 D8: prefix of the synthetic User message the LOOP injects when it
+// auto-attaches a tool-refused image mid-turn. ONE definition so the loop
+// (builder), the TUI input-history seeds (which must skip these -- recalling
+// them would dump marker text into the composer) and the export all agree on
+// the literal. Stored like any user message (schema unchanged); only the
+// recall/UI layer treats the prefix specially.
+inline constexpr std::string_view kAutoAttachedMarker = "[auto-attached]";
 
 // RFC 4648 base64, no line breaks. Pure.
 std::string base64_encode(std::string_view bytes);
@@ -104,6 +111,18 @@ load_image_attachments(const std::filesystem::path& root, const std::vector<std:
 // total ... · /image clear ...") when the candidate would not fit.
 bool image_stage_fits(const std::vector<ImageAttachment>& already_staged,
                       const ImageAttachment& candidate, std::string* error = nullptr);
+
+// 026 D8 (mid-turn auto-attach): loads an image from an ALREADY-RESOLVED
+// absolute path -- the shape the file tools' image_path_hint carries (the
+// tool resolved it inside the workspace before refusing, so the boundary is
+// already proven; re-resolving against an unknown root would be wrong
+// here). Same read-with-cap discipline and fail-closed contract as
+// load_image_attachment; display_path is the file name (no workspace root
+// is in scope at the call site). Used by run_turn to inject the refused
+// image into the SAME turn's next request.
+std::optional<ImageAttachment> load_image_attachment_resolved(const std::filesystem::path& resolved,
+                                                              std::size_t max_bytes = 0,
+                                                              std::string* error = nullptr);
 
 // OpenAI wire form: "data:<media_type>;base64,<payload>".
 std::string image_data_url(const ImagePart& part);

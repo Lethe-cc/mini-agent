@@ -1731,10 +1731,13 @@ def main():
     read_all(afd2, 0.8)
     os.write(afd2, b"READIMAGE open the screenshot\r")
     aa_turn = strip_csi(read_all(afd2, 6.0))
-    expect("[auto] [image] shot.png" in aa_turn,
-           "026 auto-attach: the refused image is staged with a visible [auto] row")
-    expect("saw the refusal" in aa_turn,
-           "026 auto-attach: the READIMAGE turn completes after the refusal")
+    # 026 D8 mid-turn injection: the refused image rides the SAME turn's
+    # next request -- the mock's second round (last user message becomes the
+    # synthetic [auto-attached]) answers IMAGESEEN 1 inside this turn.
+    expect("[auto] [image] shot.png" in aa_turn and "attached to THIS turn" in aa_turn,
+           "026 D8: the refused image is injected with a visible [auto] row")
+    expect("IMAGESEEN 1" in aa_turn,
+           "026 D8: the model sees the image inside the same turn (no extra Enter)")
     aa_next = strip_csi(read_after(afd2, b"so what do you see?\r", 6.0))
     expect("IMAGESEEN 1" in aa_next,
            "026 auto-attach: pressing Enter sends the staged image (no /image needed)")

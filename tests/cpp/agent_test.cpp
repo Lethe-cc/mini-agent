@@ -1620,6 +1620,156 @@ void test_max_tool_rounds() {
     check(every_request_had_tools, "unlimited: no tools-stripped closing round is ever injected");
 }
 
+// 026 D8: mid-turn auto-attach. A tool refusal carrying image_path_hint is
+// loaded by the LOOP and injected as a synthetic [auto-attached] User
+// message before the NEXT provider round -- the model sees the image inside
+// the same turn. The loop layer is fully unit-testable (fake provider +
+// fake runtime); the UI echo rows ride the existing pty sections.
+void test_026_mid_turn_injection() {
+    using namespace mini_agent;
+    struct ImgRefuser final : ToolRuntime {
+        std::string png_path;
+        std::vector<ToolDefinition> list() override {
+            ToolDefinition d;
+            d.name = "peek";
+            d.input_schema_json = R"({"type":"object"})";
+            d.source = "fake";
+            return {d};
+        }
+        ToolResult call(const ToolCall&, const ShouldAbort&) override {
+            ToolResult result{"peek: image file; attach it", true};
+            result.image_path_hint = png_path;
+            return result;
+        }
+    };
+    struct TwoRound final : Provider {
+        int n = 0;
+        std::vector<std::size_t> images_seen;
+        std::string complete(const Chat&, const std::function<void(std::string_view)>&,
+                             const ShouldAbort&) override {
+            return "";
+        }
+        CompletionResult complete_chat(const Chat& chat, const std::string&,
+                                       const std::function<void(std::string_view)>&,
+                                       const ShouldAbort&) override {
+            std::size_t images = 0;
+            for (const auto& m : chat.messages())
+                images += m.images.size();
+            images_seen.push_back(images);
+            ++n;
+            CompletionResult r;
+            if (n == 1) {
+                r.tool_calls = {ToolCall{"p1", "peek", "{}"}};
+                return r;
+            }
+            r.text = "I can see it now";
+            return r;
+        }
+    };
+
+    std::error_code ec;
+    const auto dir =
+        std::filesystem::temp_directory_path() / ("mini_agent_d8_" + generate_session_id());
+    std::filesystem::create_directories(dir, ec);
+    auto png = [&](const char* name, std::size_t filler) {
+        std::string bytes = "\x89PNG\r\n\x1a\n";
+        bytes.append(filler, 'p');
+        std::ofstream stream(dir / name, std::ios::binary);
+        stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        return (dir / name).string();
+    };
+
+    // ON: injection lands before round 2; on_tool sees summary+no hint;
+    // the committed history carries the synthetic user message.
+    {
+        const auto path = png("a.png", 64);
+        ToolRegistry reg;
+        auto owned = std::make_unique<ImgRefuser>();
+        owned->png_path = path;
+        reg.add(std::move(owned));
+        TwoRound provider;
+        Chat chat;
+        TurnOptions options;
+        options.tools = &reg;
+        options.auto_attach_tool_images = true;
+        std::string on_summary;
+        bool on_hint_empty = false;
+        options.on_tool = [&](const ToolCall&, const ToolResult& result, bool) {
+            on_summary = result.image_auto_summary;
+            on_hint_empty = result.image_path_hint.empty();
+        };
+        const auto text = run_turn(
+            chat, provider, "look", [](std::string_view) {}, [] { return false; }, options);
+        check(text == "I can see it now", "d8: turn completes");
+        check(provider.images_seen.size() == 2 && provider.images_seen[0] == 0 &&
+                  provider.images_seen[1] == 1,
+              "d8: round 2 carried the injected image (0 -> 1)");
+        check(!on_summary.empty() && on_summary.find("[image]") == 0,
+              "d8: on_tool sees the auto-attach summary");
+        check(on_hint_empty, "d8: injected hint consumed (UI must not re-stage)");
+        bool synthetic = false;
+        for (const auto& m : chat.messages())
+            synthetic =
+                synthetic || (m.role == Role::User &&
+                              m.content.rfind(kAutoAttachedMarker, 0) == 0 && m.images.size() == 1);
+        check(synthetic, "d8: committed history carries the [auto-attached] message");
+    }
+    // OFF (default): pre-D8 behavior survives -- no injection, hint stays
+    // for the UI staging fallback.
+    {
+        const auto path = png("b.png", 64);
+        ToolRegistry reg;
+        auto owned = std::make_unique<ImgRefuser>();
+        owned->png_path = path;
+        reg.add(std::move(owned));
+        TwoRound provider;
+        Chat chat;
+        TurnOptions options;
+        options.tools = &reg;
+        std::string on_summary;
+        bool hint_survived = false;
+        options.on_tool = [&](const ToolCall&, const ToolResult& result, bool) {
+            on_summary = result.image_auto_summary;
+            hint_survived = !result.image_path_hint.empty();
+        };
+        run_turn(chat, provider, "look", [](std::string_view) {}, [] { return false; }, options);
+        check(on_summary.empty() && hint_survived, "d8: off keeps the hint for UI staging");
+        check(provider.images_seen.size() == 2 && provider.images_seen[1] == 0,
+              "d8: off injects nothing");
+        bool synthetic = false;
+        for (const auto& m : chat.messages())
+            synthetic = synthetic || m.content.rfind(kAutoAttachedMarker, 0) == 0;
+        check(!synthetic, "d8: off leaves history without synthetic rows");
+    }
+    // Budget collision: the turn already staged a huge image -> injection
+    // fails -> hint survives (fallback), request never exceeds the turn cap.
+    {
+        const auto path = png("c.png", 64);
+        ToolRegistry reg;
+        auto owned = std::make_unique<ImgRefuser>();
+        owned->png_path = path;
+        reg.add(std::move(owned));
+        TwoRound provider;
+        Chat chat;
+        TurnOptions options;
+        options.tools = &reg;
+        options.auto_attach_tool_images = true;
+        ImageAttachment big;
+        big.media_type = "image/png";
+        big.raw_bytes = kMaxImageTurnBytes;
+        big.display_path = "huge.png";
+        options.images = {big};
+        bool hint_survived = false;
+        options.on_tool = [&](const ToolCall&, const ToolResult& result, bool) {
+            hint_survived = !result.image_path_hint.empty();
+        };
+        run_turn(chat, provider, "look", [](std::string_view) {}, [] { return false; }, options);
+        check(hint_survived, "d8: over-budget injection refused, hint falls back to staging");
+        check(provider.images_seen[1] == 1, "d8: only the pre-staged image rides (no overflow)");
+    }
+    std::filesystem::remove_all(dir);
+}
+
 // 027 M2: request-side vision degradation. Pattern matcher (015 philosophy)
 // + the stripped wire shape. The retry/flag plumbing itself runs against the
 // python mock E2E (pty smoke VISIONREJECT section) -- a real HTTP round trip
@@ -4494,6 +4644,7 @@ int main() {
     test_input_history();
     test_git_tools();
     test_image_input();
+    test_026_mid_turn_injection();
     test_027_vision_capability();
     test_027_vision_rejection();
     if (failures) {

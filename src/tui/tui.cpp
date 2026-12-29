@@ -101,7 +101,8 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
     // Seeded from the restored session so --session resumes recall too.
     std::vector<std::string> history;
     for (const auto& m : session.chat.messages())
-        if (m.role == Role::User && !m.content.empty() && m.content.front() != '/')
+        if (m.role == Role::User && !m.content.empty() && m.content.front() != '/' &&
+            m.content.rfind(mini_agent::kAutoAttachedMarker, 0) != 0)
             history.push_back(m.content);
     // Design 023 (P2): persisted sanitized slash lines join recall after
     // the chat seed (exact interleaving with old chat lines is not
@@ -508,9 +509,17 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                                                          round.executed, round.is_error,
                                                          round.elapsed_ms, round.result_bytes));
             tools_active = true;
-            // 026 auto-attach: offer the refused image right after its row.
-            if (!round.image_hint_path.empty())
+            // 026 auto-attach: two shapes, never both for one refusal --
+            // D8 (summary): the loop injected the image into THIS turn's
+            // next request, echo the row so the user sees what happened;
+            // D7 (hint): injection off/failed, stage for the next message.
+            if (!round.image_auto_summary.empty()) {
+                screen.commit("[auto] " + sanitize_display(round.image_auto_summary) +
+                              " attached to THIS turn (the model can see it now)");
+                logger->event("image_auto_attach", {{"scope", "turn"}});
+            } else if (!round.image_hint_path.empty()) {
                 auto_attach_image(round.image_hint_path);
+            }
         }
     };
 

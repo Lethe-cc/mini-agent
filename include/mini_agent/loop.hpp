@@ -72,6 +72,15 @@ struct TurnOptions {
     // second request-side rule set. 0 = keep none (payloads never persist
     // past the turn that sent them).
     std::size_t image_keep_turns = 3;
+    // 026 D8 (design 026 §4.5): mid-turn auto-attach. When a file tool
+    // refuses an image (image_path_hint set), the loop loads it and appends
+    // a synthetic "[auto-attached]" User message to the SAME turn's next
+    // request -- the model sees the picture without any user round trip.
+    // Consent: the user already approved this tool call; injection only
+    // routes its result through the one channel that reaches vision input.
+    // Off (default) keeps the pre-D8 behavior: the hint falls through to
+    // the UI, which may stage it for the NEXT message.
+    bool auto_attach_tool_images = false;
     // 026: optional out-count of image payloads pruned at commit (metadata
     // for the UI note; untouched when the turn failed). The stored-history
     // byte budget itself is kMaxImageSessionBytes (image.hpp): sizing it is

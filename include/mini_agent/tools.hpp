@@ -42,6 +42,15 @@ struct ToolResult {
     // stored; empty everywhere else.
     std::string image_path_hint;
 
+    // 026 D8: UI summary line when the LOOP auto-attached this result's
+    // image into the SAME turn's next request (mid-turn injection: the
+    // model refused-to-read image arrives as an attachment without the
+    // user doing anything). When set, image_path_hint is consumed (empty)
+    // -- the UI must not double-stage. Empty when injection was off,
+    // failed, or the budget refused (then the hint survives and the TUI
+    // falls back to staging it for the NEXT message).
+    std::string image_auto_summary;
+
     // The two-argument form every existing call site (src + tests) uses.
     // Declared because auto-attach appended a fourth member: without it,
     // brace initialization trips -Wmissing-field-initializers at every site

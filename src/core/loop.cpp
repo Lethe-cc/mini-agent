@@ -175,6 +175,12 @@ std::string run_turn(Chat& chat, Provider& provider, std::string_view user_input
             break;
         }
         // v2.0 executes calls sequentially (008 section 2 non-goal).
+        // 026 D8: images auto-attached from tool refusals this round, in
+        // call order; appended as ONE synthetic User message AFTER all of
+        // this round's Tool messages (strict gateways require
+        // assistant(tool_calls) -> tool* -> user, never an interleaved
+        // user).
+        std::vector<ImageAttachment> injected;
         for (const auto& call : result.tool_calls) {
             bool executed = false;
             ToolResult tool_result;
@@ -201,6 +207,35 @@ std::string run_turn(Chat& chat, Provider& provider, std::string_view user_input
             if (abort()) {
                 throw ProviderError(ProviderErrorKind::Cancelled, "request cancelled");
             }
+            // 026 D8 (design 026 §4.5): a file tool refused an image because
+            // only user-attached images reach the model's vision input. When
+            // auto-attach is on, DELIVER it in this same turn: the model's
+            // next round sees the attachment and self-corrects, no user
+            // round trip. The refusal text stays as-is (the tool result is
+            // the honest record); consent is the tool call the user already
+            // approved -- injection only completes that call's delivery
+            // through the one channel that works. Budget: the SAME per-turn
+            // gates as user staging, so injection can never push the request
+            // past what load_image_attachments would have allowed.
+            if (options.auto_attach_tool_images && !tool_result.image_path_hint.empty()) {
+                std::string attach_error;
+                auto loaded = load_image_attachment_resolved(
+                    std::filesystem::path(tool_result.image_path_hint), kMaxImageBytes,
+                    &attach_error);
+                std::vector<ImageAttachment> staged_now = options.images;
+                staged_now.insert(staged_now.end(), injected.begin(), injected.end());
+                if (loaded && image_stage_fits(staged_now, *loaded, &attach_error)) {
+                    tool_result.image_auto_summary = image_summary_line(
+                        loaded->display_path, loaded->media_type, loaded->raw_bytes);
+                    injected.push_back(std::move(*loaded));
+                    // Consumed: the UI must not also stage it for the next
+                    // message (double delivery). A FAILED injection keeps the
+                    // hint -- the TUI falls back to the D7 staging path (next
+                    // message, visible [auto] row), so the image is delayed
+                    // by one turn, never lost.
+                    tool_result.image_path_hint.clear();
+                }
+            }
             if (options.on_tool) {
                 options.on_tool(call, tool_result, executed);
             }
@@ -209,6 +244,13 @@ std::string run_turn(Chat& chat, Provider& provider, std::string_view user_input
             tool_message.content = std::move(tool_result.text);
             tool_message.tool_call_id = call.id;
             staging.add(std::move(tool_message));
+        }
+        if (!injected.empty()) {
+            Message auto_attached;
+            auto_attached.role = Role::User;
+            auto_attached.content.assign(kAutoAttachedMarker);
+            attach_images(&auto_attached, std::move(injected));
+            staging.add(std::move(auto_attached));
         }
     }
 

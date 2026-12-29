@@ -83,17 +83,22 @@ Provider 把中性 side field 映射为 OpenAI 多模态 parts：`content` → `
 | config.json | `image_auto_attach` | true（仅 false 落盘） | §4.5 auto-attach 开关；非布尔 fail-closed 拒绝加载 |
 | 常量 | `kMaxImageBytes` 4 MiB / `kMaxImagesPerTurn` 4 / `kMaxImageTurnBytes` 4 MiB / `kMaxImageSessionBytes` 6 MiB / `kImageTokenEstimate` 1400 | — | 存储协议级数字，有意不开放配置：与 10 MiB 加载上限联动，改一个要同时核对另一处 |
 
-### 4.5 auto-attach（2026-12-29 补充修订，维护者批准）
+### 4.5 auto-attach（2026-12-29 补充修订，维护者批准；2026-12-30 D8 升级为回合内注入）
 
 **动机**：模型让用户"attach 那张图"后，用户要手打 `/image <path>` + 重写问题——交接提示把成本压回了用户。补充：文件工具因"图片仅用户附件"拒绝时，TUI 自动把**那张被拒绝的图**暂存给下一条消息。
 
-**同意模型（红线）**：自动化只到"暂存"，**绝不自动发送、绝不写 composer**（输入行可能正被用户占用——Enter 队列期间草稿神圣；静默改输入行破坏"正文即字面"心智）。用户下一次 Enter 就是明示同意——**空输入行的裸 Enter 同样成立**（带暂存时裸 Enter 发送图片-only 消息，与 026 ask 的无文字附件语义一致；streaming/审批/compact 期间裸 Enter 保持无操作，不吞暂存）；`[auto]` 行全程可见、`/image clear` 一键撤销、config 可全局关闭。与 `a` 键（会话级审批免问）同级的既有便利化承诺。
+**同意模型（红线，D8 后修订）**：自动化到"投递"，但**绝不写 composer、绝不替用户发起新回合**。两级形态：
+
+- **D8（首选，`auto_attach_tool_images`）**：注入发生在**同一回合内**——loop 在工具拒绝处加载图片，于本轮全部 Tool 消息之后追加一条 synthetic User 消息（`[auto-attached]` 标记 + ImagePart；严格网关要求 assistant(tool_calls)→tool\*→user 次序，故注入点在轮尾），模型下一轮直接看见，**零额外回车**。同意依据：用户已批准这一次工具调用，注入只是把它的结果送进唯一可达的通道（wire 面 Tool content 仍是字符串，OpenAI 契约不破）；工具错误文本原样保留（诚实记录）。
+- **D7 回落（注入关闭或预算不足时）**：退回"暂存给下一条消息"——下一条消息（含**裸 Enter** = 图片-only 回合，与 026 ask 无文字附件语义一致）由用户发出；`/image clear` 可撤、`[auto]` 行可见。注入成功时 hint 被消费（UI 不再重复暂存）；注入失败（超 4 MiB/回合预算/IO）时 hint 保留走回落，图片只延迟一回合、不丢失。
+
+composer 全程不被程序写入（输入行"正文即字面"心智保留）；config `image_auto_attach` 一键关闭两级自动化。与 `a` 键（会话级审批免问）同级的既有便利化承诺。
 
 **链路（全部复用既有件，零新机制）**：
 1. `FileRuntime::call` 的图片拒绝改经 `image_refusal()` 构造，额外携带 `ToolResult::image_path_hint`（仅 resolved path；`ToolResult` 注释更新——UI 数据，永不入模型/日志正文）；
-2. worker 的 `on_tool` 把 hint 挂进 `ToolRound::image_hint_path`（bridge 载荷，数据非行为）；
-3. 主线程 `drain_tool_events` 见到 hint → `auto_attach_image()`：走与 `/image` **完全相同**的 `load_image_attachments`（workspace 重验是 defense-in-depth）+ `image_stage_fits`（回合预算，与 D1 同一规则集）；已在 staging 的同路径 → 提示"already staged"不重复；预算满 → `[hint] auto-attach skipped: …`，不静默；
-4. 成功 → `[auto] [image] … staged for your next message · Enter sends · /image clear` + `image_auto_attach` 日志事件（仅字节数元数据）。
+2. **D8 注入（loop 层，`TurnOptions::auto_attach_tool_images`，CLI/TUI 从 `config.image_auto_attach` 接线）**：`run_turn` 在工具执行后消费 hint——`load_image_attachment_resolved()`（hint 已是 resolved 绝对路径，boundary 由工具证明过，重解析反而错误）+ `image_stage_fits` 对 `options.images + 本轮已注入` 做同规则预算；成功 → 本轮全部 Tool 消息之后追加**一条** synthetic User 消息（`kAutoAttachedMarker` "[auto-attached]" 常量开头 + `attach_images` 的 [image] 标记行与 ImagePart；轮尾位置是 strict gateway 的 `assistant(tool_calls)→tool*→user` 次序要求），hint 消费、`image_auto_summary` 置位供 UI 回显；失败（IO/超 4 MiB/回合预算）→ hint 保留走 D7 回落，图片只延迟一回合；
+3. **D7 回落（staging，原链路）**：worker `on_tool` 见 `summary` 非空 → `ToolRound::image_auto_summary`（TUI 回显 `[auto] … attached to THIS turn`，CLI stderr note，日志 `image_auto_attach scope=turn`）；仅 hint 非空（注入关/失败）→ `ToolRound::image_hint_path` → 主线程 `auto_attach_image()` 走与 `/image` 完全相同的 `load_image_attachments` + `image_stage_fits`，成功暂存给下一条消息（`staged for your next message · Enter sends`）。一次拒绝只走一条路，永不双投递；
+4. synthetic 消息正常入历史（schema 不变——就是普通 user 消息），但**输入历史种子两处**（启动 + 会话切换）按 `kAutoAttachedMarker` 前缀过滤，↑ 召回不会拉出图片标记文本。
 
 **与 D2 的相互作用（coexistence 规则）**：失败/中断回合的归还由"替换 pending_images"改为**合并去重**（`restore_staged_images`）——回合中途 auto-attach 可能已暂存新图，直接替换会吞掉它们；合并同样过 `image_stage_fits`（回合预算对归还图同样生效，超预算者带 `[hint] returned image dropped` 可见地放弃）。
 
@@ -135,7 +140,7 @@ Provider 把中性 side field 映射为 OpenAI 多模态 parts：`content` → `
 | 预算越界复现 | 4×3.7 MiB 经 `/image` 暂存 | 修复前：4 张全 staged、20.8 MB 请求、提交裁 3；修复后：第 2 张起 "[error] …per turn"，listing 仅 1 张 |
 | 失败回合归还 | `/image` + `IMGFAIL` 500 后重发 | 修复前第二次请求 0 图；修复后 `[1,1]`，屏上有 "kept for your next message" |
 | 保存上限 | 构造 >10 MiB session 触发 save | 拒绝保存、报 "MiB load limit…/compact"、无 tmp 残留、原档完好 |
-| auto-attach（§4.5，2026-12-29） | agent_test 3 断言（hint 字段矩阵：图像带 resolved path／非图二进制无／成功无）+ config 3 断言（off 落盘往返、非布尔 fail-closed）+ pty TUI auto-attach 段 7 断言（[auto] 行、补话发送、**裸 Enter 发送图片-only 消息**、schema 3 持久、image_auto_attach=false 零暂存） | `python3 scripts/cpp_check.py --preset linux-gcc-debug`；`python3 tests/pty_tui_smoke.py` | 通过（TUI 全量 268 PASS / 0 FAIL；CLI ALL PASS；merge-restore 改造后重跑） | read_file 拒绝→提示→模型转告链路以 mock 剧本（READIMAGE）驱动，非真实模型行为验证 |
+| auto-attach（§4.5，2026-12-29） | agent_test 3 断言（hint 字段矩阵：图像带 resolved path／非图二进制无／成功无）+ `test_026_mid_turn_injection`（注入 3 场景）+ config 3 断言（off 落盘往返、非布尔 fail-closed）+ pty TUI auto-attach 段（[auto] 行、裸 Enter 回落发送、schema 3 持久、开关关闭零动作）+ **D8 段 2 断言（注入行 "attached to THIS turn"、同回合 IMAGESEEN 1——无需额外回车）** | `python3 scripts/cpp_check.py --preset linux-gcc-debug`；`python3 tests/pty_tui_smoke.py` | 通过（TUI 全量 268 PASS / 0 FAIL；CLI ALL PASS；merge-restore 改造后重跑） | read_file 拒绝→提示→模型转告链路以 mock 剧本（READIMAGE）驱动，非真实模型行为验证 |
 | 未验证 | 真实 vision 网关（非 mock）、Windows（不支持）、macOS（024 已移出） | 如实标注；mock 断言只证明线形，不证明任何特定网关的宽容度 |
 
 ## 9. 实现偏差与已知限制
@@ -149,6 +154,7 @@ Provider 把中性 side field 映射为 OpenAI 多模态 parts：`content` → `
 - **D5（不做，记录）**：非 vision 模型无门禁（§2）；`kImageTokenEstimate`=1400 是粗估常数，各网关真实计费形状不同；6 MiB 图片 + 长转录仍可触发保存拒绝（D3 把它变成显式错误而非不可读档，进一步的用户侧瘦身工具未建）。2026-12-29 六家附件调研（[file-attachment-survey](../references/file-attachment-survey.md)）给出零依赖可落地的替代模式：请求侧按 400 错误模式 strip（历史保图，Codewhale/opencode 式），已列为该缺口的首选后续输入。027 M1（2026-12-29）已落地其中的静态判断一半：快照第 5 列 vision 三态 + CLI/TUI advisory 警告（不做门禁）；400 模式识别与请求侧 strip 已由 027 M2 落地（同 session 内能力 400→strip 重试+会话级降级 flag+历史保图），见 [027](027-vision-capability.md) §5.2。
 - **D6（不做，记录）**：`/compact` 摘要区不清图片 payload（§6）；`MINI_AGENT_IMAGE_KEEP_TURNS` 仅 env/config，TUI 无 `/image keep` 即时开关（config 文件编辑可用）。
 - **D7（2026-12-29 补充，维护者批准）**：新增 §4.5 auto-attach——文件工具图片拒绝的 hint 经 ToolResult→ToolRound 桥接至主线程自动暂存；D2 归还语义由「替换」改为「合并去重」以兼容回合中途 auto-attach；config 增 `image_auto_attach`（默认 true，仅 false 落盘）。同意模型红线：只暂存、不发送、不写 composer。**2026-12-30 实测补修**：>64 KiB 图片曾绕过 hint（too-large 先行），现按 §4.5"超 64 KiB 入口修正"处理——图片在 4 MiB 附件预算内一律路由到 hint。
+- **D8（2026-12-30 升级，维护者批准"和 tool 动作一样自动"）**：auto-attach 从"暂存给下一条"升级为**同回合注入**——loop 消费工具拒绝 hint，在本轮 Tool 消息后追加 `[auto-attached]` synthetic User 消息，模型下一轮直接看见（零回车）；D7 暂存降级为注入关闭/失败时的回落路径。同意依据从"下一次 Enter"改为"用户已批准这次工具调用，注入是其结果的投递补全"。agent_test `test_026_mid_turn_injection`（注入矩阵：ON 回合内送达+summary+历史、OFF 保持 D7 语义、预算冲突回落不溢出）+ pty D8 段钉扎；wire 面 Tool content 仍为字符串（注入走 user 位置，OpenAI 契约不破）。
 
 ## 最终核对
 

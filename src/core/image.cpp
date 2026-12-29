@@ -167,6 +167,61 @@ std::optional<ImageAttachment> encode_image_bytes(std::string_view bytes,
     return attachment;
 }
 
+namespace {
+// Capped binary read shared by both loaders: streams in 64 KiB chunks and
+// refuses as soon as the accumulated size would exceed `cap` (never buffers
+// more than the limit, same discipline as read_file_bytes). Internal
+// linkage: not part of the image.hpp contract.
+std::optional<std::string> read_capped_bytes(const std::filesystem::path& file, std::size_t cap,
+                                             std::string* error) {
+    auto fail = [&](const std::string& why) -> std::optional<std::string> {
+        if (error)
+            *error = why;
+        return std::nullopt;
+    };
+    std::ifstream stream(file, std::ios::binary);
+    if (!stream)
+        return fail(file.string() + ": cannot open");
+    std::string buffer;
+    // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result)
+    buffer.reserve(64u * 1024u);
+    char chunk[65536];
+    for (;;) {
+        stream.read(chunk, static_cast<std::streamsize>(sizeof(chunk)));
+        const std::streamsize got = stream.gcount();
+        if (got > 0) {
+            if (buffer.size() + static_cast<std::size_t>(got) > cap) {
+                return fail(file.string() + ": image too large (> " + format_byte_size(cap) +
+                            " limit)");
+            }
+            buffer.append(chunk, static_cast<std::size_t>(got));
+        }
+        if (got < static_cast<std::streamsize>(sizeof(chunk)))
+            break;
+    }
+    return buffer;
+}
+} // namespace
+
+std::optional<ImageAttachment> load_image_attachment_resolved(const std::filesystem::path& resolved,
+                                                              std::size_t max_bytes,
+                                                              std::string* error) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(resolved, ec)) {
+        if (error)
+            *error = resolved.string() + ": not a regular file";
+        return std::nullopt;
+    }
+    const std::size_t cap = max_bytes ? max_bytes : kMaxImageBytes;
+    auto bytes = read_capped_bytes(resolved, cap, error);
+    if (!bytes)
+        return std::nullopt;
+    auto attachment = encode_image_bytes(*bytes, resolved.filename().string(), cap, error);
+    if (!attachment && error && error->empty())
+        *error = resolved.string() + ": not a supported image";
+    return attachment;
+}
+
 std::optional<ImageAttachment> load_image_attachment(const std::filesystem::path& root,
                                                      std::string_view raw, std::size_t max_bytes,
                                                      std::string* error) {
@@ -186,29 +241,10 @@ std::optional<ImageAttachment> load_image_attachment(const std::filesystem::path
     if (!std::filesystem::is_regular_file(resolved, ec))
         return fail(resolved.string() + ": not a regular file");
     const std::size_t cap = max_bytes ? max_bytes : kMaxImageBytes;
-    // Read with the cap +1 so an oversized file is refused without ever
-    // buffering more than the limit (same discipline as read_file_bytes).
-    std::ifstream stream(resolved, std::ios::binary);
-    if (!stream)
-        return fail(resolved.string() + ": cannot open");
-    std::string buffer;
-    // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result)
-    buffer.reserve(64u * 1024u);
-    char chunk[65536];
-    for (;;) {
-        stream.read(chunk, static_cast<std::streamsize>(sizeof(chunk)));
-        const std::streamsize got = stream.gcount();
-        if (got > 0) {
-            if (buffer.size() + static_cast<std::size_t>(got) > cap) {
-                return fail(resolved.string() + ": image too large (> " + format_byte_size(cap) +
-                            " limit)");
-            }
-            buffer.append(chunk, static_cast<std::size_t>(got));
-        }
-        if (got < static_cast<std::streamsize>(sizeof(chunk)))
-            break;
-    }
-    auto attachment = encode_image_bytes(buffer, display_for(root, resolved), cap, error);
+    auto bytes = read_capped_bytes(resolved, cap, error);
+    if (!bytes)
+        return std::nullopt;
+    auto attachment = encode_image_bytes(*bytes, display_for(root, resolved), cap, error);
     if (!attachment && error && error->empty())
         *error = resolved.string() + ": not a supported image";
     return attachment;

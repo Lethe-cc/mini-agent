@@ -49,6 +49,10 @@ struct ToolRound {
     // the main thread may stage it as a pending attachment (advisory only;
     // the user's Enter stays the consent to send). Never model-visible.
     std::string image_hint_path;
+    // 026 D8: when non-empty, the LOOP already injected the refused image
+    // into THIS turn's next request (summary line for the [auto] row). The
+    // main thread shows the row and must NOT stage (hint is then empty).
+    std::string image_auto_summary;
 };
 
 // Auto-deny budget for one approval request (design 008 section 5.4): the

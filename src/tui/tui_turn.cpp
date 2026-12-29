@@ -104,6 +104,7 @@ void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std
         // 026 auto-attach: forward the image-refusal hint (data, not
         // behavior: the main thread decides whether to stage).
         round.image_hint_path = tool_result.image_path_hint;
+        round.image_auto_summary = tool_result.image_auto_summary; // 026 D8
         // v5 (design 011): stage the human preview on the worker
         // (loop) thread right after execution -- the registry's
         // result_preview shares call()'s single-owner contract.
@@ -157,6 +158,7 @@ void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std
         // the loop prunes payloads at the commit boundary.
         turn_options.images = std::move(images);
         turn_options.image_keep_turns = turn_config.image_keep_turns;
+        turn_options.auto_attach_tool_images = turn_config.image_auto_attach; // 026 D8
         turn_options.images_pruned_out = &r.images_pruned;
         r.reply = run_turn(
             chat, provider, user_msg, [&](std::string_view d) { S.bridge.append_delta(d); },
