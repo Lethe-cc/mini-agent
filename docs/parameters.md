@@ -223,6 +223,7 @@ mini-agent --help | --version
 | `max_tool_rounds` | int>0 或 `-1` | 128 | ⚠ 0/其他负数/超 2^32/垃圾回落 128 | 单回合工具循环上限（2026-12-29 起默认 128，旧版 8）；到顶后以无工具请求收尾。收尾轮若模型仍回工具调用（qwen 实测会），调用被剥离不落历史，TUI/CLI 显式提示"轮次上限已达，再发一条消息继续"（2026-12-23 修复静默空 `AI:`）。**`-1` = 不限轮数**：无收尾轮、工具一直 advertised 到模型自己停，预算提示不可能出现；此时唯一上限是上下文窗口（`/compact` 是减负手段），长回合的 token 花费与撞窗风险自担 |
 | `tool_timeout_seconds` | int>0 | 30 | ⚠ 回落 30 | 单次工具执行超时（`run_bash` 可被参数覆盖） |
 | `image_keep_turns` | int≥0 | 3 | ⚠ 负数/垃圾回落 3 | **026 图片保留回合数**（[设计 026](design/026-image-input.md) §5）：默认值 3 不落盘，0 合法并持久为 0（图片不超出发送回合）；env `MINI_AGENT_IMAGE_KEEP_TURNS` 优先（[§3.1](#31-全表)） |
+| `image_auto_attach` | bool | true | ❌ 非布尔拒绝 | **026 auto-attach**：TUI 中 `read_file`/`preview_file` 因"图片仅用户附件"拒绝某文件时，自动把该图**暂存**给下一条消息（`[auto]` 行可见、`/image clear` 可撤、Enter 仍是发送同意步）；仅 TUI 生效（CLI `ask` 一次性进程无暂存语义）；预算/边界/失败归还与手动 `/image` 完全同规则（[设计 026 §4.5](design/026-image-input.md)） |
 | `log_file` | string | 空（=默认 /tmp 路径） | ⚠ 类型错→空 | 元数据日志路径；`"off"` 关闭 |
 | `log_level` | — | — | 忽略 | **会话级字段**：文件里写了也不生效、下次保存丢弃（同旧字段 `debug_log`/`debug_log_aux`） |
 | `mcp_servers` | object | `{}` | ❌ 条目非法拒绝；⚠ 整体非 object 跳过 | server 名 → 条目，见 [§4.3](#43-mcp_servers-条目) |

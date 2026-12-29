@@ -49,6 +49,18 @@ std::string binary_note(const std::filesystem::path& path, const std::string& co
            (name.empty() ? "PATH" : name) + " ...)";
 }
 
+// 026 auto-attach: refusal result builder shared by read_file/preview_file.
+// An image refusal additionally carries the RESOLVED path as a UI-only hint
+// (never model-visible): the TUI offers to stage it as a pending attachment
+// so the user only has to press Enter. Non-image binaries get no hint.
+ToolResult image_refusal(const std::string& path_raw, const std::filesystem::path& resolved,
+                         const std::string& content) {
+    ToolResult result{path_raw + ": " + binary_note(resolved, content), true};
+    if (!sniff_image_media_type(content).empty())
+        result.image_path_hint = resolved.string();
+    return result;
+}
+
 // 026: the binary gate for text-returning file tools. NUL alone is not
 // enough: an image body can be NUL-free (a PNG signature is \x89PNG\r\n\x1a
 // \n), and dumping its raw bytes into the model context is exactly the
@@ -315,7 +327,7 @@ ToolResult FileRuntime::call(const ToolCall& call, const ShouldAbort& should_abo
         if (!read_file_bytes(resolved, config_.read_limit_bytes, &content, &bad))
             return bad;
         if (looks_binary(content))
-            return ToolResult{path_raw + ": " + binary_note(resolved, content), true};
+            return image_refusal(path_raw, resolved, content);
         // Line-range slice with cat -n numbering.
         const auto lines = diff_split_lines(content);
         std::size_t from = 1;
@@ -362,7 +374,7 @@ ToolResult FileRuntime::call(const ToolCall& call, const ShouldAbort& should_abo
         if (!read_file_bytes(resolved, config_.read_limit_bytes, &content, &bad))
             return bad;
         if (looks_binary(content))
-            return ToolResult{path_raw + ": " + binary_note(resolved, content), true};
+            return image_refusal(path_raw, resolved, content);
         if (content.empty())
             return ToolResult{"(empty file)", false};
         // The body is carried to the UI via result_preview(); the model

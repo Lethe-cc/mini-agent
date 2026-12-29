@@ -35,6 +35,22 @@ struct ToolResult {
     // image through that channel needs the array-content shape, which is an
     // unverified fact per gateway (008 section 9 R2 discipline). Images are
     // user-attached only (026 section 6).
+    // 026 UX addendum (auto-attach): when a file tool REFUSES an image for
+    // exactly that reason, this carries the resolved path so the TUI can
+    // OFFER the attachment by staging it (user still sends: Enter is the
+    // consent step). Purely advisory UI data -- never model-visible, never
+    // stored; empty everywhere else.
+    std::string image_path_hint;
+
+    // The two-argument form every existing call site (src + tests) uses.
+    // Declared because auto-attach appended a fourth member: without it,
+    // brace initialization trips -Wmissing-field-initializers at every site
+    // (same discipline as Message's four-arg constructor in 026). The hint
+    // is set explicitly by image_refusal(), never through here.
+    ToolResult() = default;
+    ToolResult(std::string result_text, bool error)
+        : text(std::move(result_text)), is_error(error) {
+    }
 };
 
 // One tool source. Implementations must not throw for ordinary tool

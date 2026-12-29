@@ -2,9 +2,9 @@
 
 ## 文档状态
 
-- 状态：**已实现（含修订）**。初版实现 `c6d5852`（2026-12-28，dev 分支）；本文档与修订 D1–D4 为 2026-12-28 代码审查后补写并同日落地，§8 逐条以实际执行为准；待人工评审。
+- 状态：**已实现（含修订）**。初版实现 `c6d5852`（2026-12-28，dev 分支）；本文档与修订 D1–D4 为 2026-12-28 代码审查后补写并同日落地；D7 auto-attach 为 2026-12-29 维护者批准的交互补充（§4.5），§8 逐条以实际执行为准；待人工评审。
 - 关联任务：维护者提出"让目前的 agent 支持图片输入"。
-- 核对日期与代码修订：2026-12-28，基于 dev `c6d5852` 及本轮修订。
+- 核对日期与代码修订：2026-12-28 初修（基于 dev `c6d5852`）；2026-12-29 复核并补充 §4.5/D7（基于 dev `5c3adc0`）。
 - 上游决策：[ADR 007](../decisions/007-file-tools-workspace.md)（workspace 软边界，图片加载复用同一规则）、[ADR 008](../decisions/008-git-tool-policy.md)（提交自动化边界，不涉及本设计）、[008 §5.2](008-mcp-tools.md)（存储 vendor-neutral、Provider 负责 wire 映射——`ImagePart` 完全沿用该纪律）、[007 §5.5](007-agent-v1.md)（session 前向拒绝）、[015](015-context-compact.md)/[017](017-context-management.md)（上下文预算与压缩，图片计入估算）。
 - 人工评审记录：无。
 
@@ -80,7 +80,24 @@ Provider 把中性 side field 映射为 OpenAI 多模态 parts：`content` → `
 | --- | --- | --- | --- |
 | config.json | `image_keep_turns` | 3（默认不落盘） | 提交后保留 payload 的最近 User 回合数；0 合法（回合即弃）；负数/垃圾回落 |
 | env | `MINI_AGENT_IMAGE_KEEP_TURNS` | — | 同上；非数字/超 6 位忽略；钳到 1024（超大=不按回合龄裁剪，字节预算仍兜底） |
+| config.json | `image_auto_attach` | true（仅 false 落盘） | §4.5 auto-attach 开关；非布尔 fail-closed 拒绝加载 |
 | 常量 | `kMaxImageBytes` 4 MiB / `kMaxImagesPerTurn` 4 / `kMaxImageTurnBytes` 4 MiB / `kMaxImageSessionBytes` 6 MiB / `kImageTokenEstimate` 1400 | — | 存储协议级数字，有意不开放配置：与 10 MiB 加载上限联动，改一个要同时核对另一处 |
+
+### 4.5 auto-attach（2026-12-29 补充修订，维护者批准）
+
+**动机**：模型让用户"attach 那张图"后，用户要手打 `/image <path>` + 重写问题——交接提示把成本压回了用户。补充：文件工具因"图片仅用户附件"拒绝时，TUI 自动把**那张被拒绝的图**暂存给下一条消息。
+
+**同意模型（红线）**：自动化只到"暂存"，**绝不自动发送、绝不写 composer**（输入行可能正被用户占用——Enter 队列期间草稿神圣；静默改输入行破坏"正文即字面"心智）。用户下一次 Enter 就是明示同意——**空输入行的裸 Enter 同样成立**（带暂存时裸 Enter 发送图片-only 消息，与 026 ask 的无文字附件语义一致；streaming/审批/compact 期间裸 Enter 保持无操作，不吞暂存）；`[auto]` 行全程可见、`/image clear` 一键撤销、config 可全局关闭。与 `a` 键（会话级审批免问）同级的既有便利化承诺。
+
+**链路（全部复用既有件，零新机制）**：
+1. `FileRuntime::call` 的图片拒绝改经 `image_refusal()` 构造，额外携带 `ToolResult::image_path_hint`（仅 resolved path；`ToolResult` 注释更新——UI 数据，永不入模型/日志正文）；
+2. worker 的 `on_tool` 把 hint 挂进 `ToolRound::image_hint_path`（bridge 载荷，数据非行为）；
+3. 主线程 `drain_tool_events` 见到 hint → `auto_attach_image()`：走与 `/image` **完全相同**的 `load_image_attachments`（workspace 重验是 defense-in-depth）+ `image_stage_fits`（回合预算，与 D1 同一规则集）；已在 staging 的同路径 → 提示"already staged"不重复；预算满 → `[hint] auto-attach skipped: …`，不静默；
+4. 成功 → `[auto] [image] … staged for your next message · Enter sends · /image clear` + `image_auto_attach` 日志事件（仅字节数元数据）。
+
+**与 D2 的相互作用（coexistence 规则）**：失败/中断回合的归还由"替换 pending_images"改为**合并去重**（`restore_staged_images`）——回合中途 auto-attach 可能已暂存新图，直接替换会吞掉它们；合并同样过 `image_stage_fits`（回合预算对归还图同样生效，超预算者带 `[hint] returned image dropped` 可见地放弃）。
+
+**范围界定**：仅 TUI（CLI `ask` 一次性进程无暂存生命周期）；仅 `read_file`/`preview_file` 的**图片**拒绝（非图像二进制无 hint）；027 M2 降级 route 下照常暂存（历史保图纪律不变，发送时自动 strip 标记行照走）。
 
 ## 6. 异常与安全
 
@@ -110,6 +127,7 @@ Provider 把中性 side field 映射为 OpenAI 多模态 parts：`content` → `
 | 预算越界复现 | 4×3.7 MiB 经 `/image` 暂存 | 修复前：4 张全 staged、20.8 MB 请求、提交裁 3；修复后：第 2 张起 "[error] …per turn"，listing 仅 1 张 |
 | 失败回合归还 | `/image` + `IMGFAIL` 500 后重发 | 修复前第二次请求 0 图；修复后 `[1,1]`，屏上有 "kept for your next message" |
 | 保存上限 | 构造 >10 MiB session 触发 save | 拒绝保存、报 "MiB load limit…/compact"、无 tmp 残留、原档完好 |
+| auto-attach（§4.5，2026-12-29） | agent_test 3 断言（hint 字段矩阵：图像带 resolved path／非图二进制无／成功无）+ config 3 断言（off 落盘往返、非布尔 fail-closed）+ pty TUI auto-attach 段 7 断言（[auto] 行、补话发送、**裸 Enter 发送图片-only 消息**、schema 3 持久、image_auto_attach=false 零暂存） | `python3 scripts/cpp_check.py --preset linux-gcc-debug`；`python3 tests/pty_tui_smoke.py` | 通过（TUI 全量 268 PASS / 0 FAIL；CLI ALL PASS；merge-restore 改造后重跑） | read_file 拒绝→提示→模型转告链路以 mock 剧本（READIMAGE）驱动，非真实模型行为验证 |
 | 未验证 | 真实 vision 网关（非 mock）、Windows（不支持）、macOS（024 已移出） | 如实标注；mock 断言只证明线形，不证明任何特定网关的宽容度 |
 
 ## 9. 实现偏差与已知限制
@@ -122,6 +140,7 @@ Provider 把中性 side field 映射为 OpenAI 多模态 parts：`content` → `
 - **D4（修复）**：`TurnOptions::image_session_bytes` 是无人赋值的死参数 → 删除，字节预算固定为 `kMaxImageSessionBytes` 常量并在 loop.hpp 注释写明"这是存储协议决策，不是回合选项"；顺带清零 image.cpp 的 tidy 新增告警、格式化新代码块、拆开混入的 models.dev 数据刷新（提交卫生，见交付说明）。
 - **D5（不做，记录）**：非 vision 模型无门禁（§2）；`kImageTokenEstimate`=1400 是粗估常数，各网关真实计费形状不同；6 MiB 图片 + 长转录仍可触发保存拒绝（D3 把它变成显式错误而非不可读档，进一步的用户侧瘦身工具未建）。2026-12-29 六家附件调研（[file-attachment-survey](../references/file-attachment-survey.md)）给出零依赖可落地的替代模式：请求侧按 400 错误模式 strip（历史保图，Codewhale/opencode 式），已列为该缺口的首选后续输入。027 M1（2026-12-29）已落地其中的静态判断一半：快照第 5 列 vision 三态 + CLI/TUI advisory 警告（不做门禁）；400 模式识别与请求侧 strip 已由 027 M2 落地（同 session 内能力 400→strip 重试+会话级降级 flag+历史保图），见 [027](027-vision-capability.md) §5.2。
 - **D6（不做，记录）**：`/compact` 摘要区不清图片 payload（§6）；`MINI_AGENT_IMAGE_KEEP_TURNS` 仅 env/config，TUI 无 `/image keep` 即时开关（config 文件编辑可用）。
+- **D7（2026-12-29 补充，维护者批准）**：新增 §4.5 auto-attach——文件工具图片拒绝的 hint 经 ToolResult→ToolRound 桥接至主线程自动暂存；D2 归还语义由「替换」改为「合并去重」以兼容回合中途 auto-attach；config 增 `image_auto_attach`（默认 true，仅 false 落盘）。同意模型红线：只暂存、不发送、不写 composer。
 
 ## 最终核对
 

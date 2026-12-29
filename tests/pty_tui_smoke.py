@@ -228,6 +228,28 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                 self.wfile.flush()
                 time.sleep(0.04)  # ~2.4 s total: keeps the Esc-interrupt window open
+        elif last_user.startswith("READIMAGE") and tool_rounds == 0:
+            # 026 auto-attach: the model tries read_file on the workspace
+            # image; the client's refusal carries the path hint, the TUI
+            # must stage the image for the NEXT message ([auto] line) --
+            # a follow-up turn's IMAGESEEN proves the Enter-sends flow.
+            frags = [
+                {"choices": [{"delta": {"role": "assistant"}}]},
+                {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "ra1",
+                    "type": "function", "function": {"name": "read_file",
+                                                     "arguments": ""}}]}}]},
+                {"choices": [{"delta": {"tool_calls": [{"index": 0,
+                    "function": {"arguments": '{"path":"shot.png"}'}}]}}]},
+                {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+            ]
+            for chunk in frags:
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                self.wfile.flush()
+        elif last_user.startswith("READIMAGE"):
+            seq = [{"choices": [{"delta": {"content": "saw the refusal"}}]},
+                   {"choices": [{"delta": {}, "finish_reason": "stop"}]}]
+            for chunk in seq:
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
         else:
             # 026: when the request carried image parts, say so in the reply --
             # the pty assertions then prove the multimodal body both reached
@@ -1691,6 +1713,70 @@ def main():
            "026 fix: the returned image is really back in staging")
     drop2 = strip_csi(read_after(ifd, b"/image clear\r", 1.0))
     expect("cleared" in drop2, "026 fix: cleanup for the next section")
+
+    # 026 auto-attach: a read_file refusal on a workspace image must STAGE
+    # that image for the next message (visible [auto] row, Enter still the
+    # consent to send, /image clear undoes it). Own process + workspace so
+    # the stored-session payload counts above stay exact.
+    aa_ws = img_root + "/ws2"
+    os.makedirs(aa_ws, 0o700)
+    write_png(aa_ws + "/shot.png")
+    apid2, afd2 = pty.fork()
+    if apid2 == 0:
+        os.execve(os.path.abspath(binary), [binary, "run", "--new", "--cwd", aa_ws],
+                  dict(img_env, MINI_AGENT_SESSION_DIR=img_root + "/sess2",
+                       MINI_AGENT_LOG=img_root + "/agent2.log",
+                       MINI_AGENT_TOOL_APPROVAL="off"))
+    set_pty_size(afd2, 24, 80)
+    read_all(afd2, 0.8)
+    os.write(afd2, b"READIMAGE open the screenshot\r")
+    aa_turn = strip_csi(read_all(afd2, 6.0))
+    expect("[auto] [image] shot.png" in aa_turn,
+           "026 auto-attach: the refused image is staged with a visible [auto] row")
+    expect("saw the refusal" in aa_turn,
+           "026 auto-attach: the READIMAGE turn completes after the refusal")
+    aa_next = strip_csi(read_after(afd2, b"so what do you see?\r", 6.0))
+    expect("IMAGESEEN 1" in aa_next,
+           "026 auto-attach: pressing Enter sends the staged image (no /image needed)")
+    # Bare Enter with staged attachments sends them (image-only turn, 026
+    # ask semantics): the [auto] row promises "Enter sends" -- prove it.
+    os.write(afd2, b"/image shot.png\r")
+    read_all(afd2, 1.0)
+    bare = strip_csi(read_after(afd2, b"\r", 6.0))
+    # 2 parts: the freshly staged copy + the previous turn's payload still
+    # inside the image_keep_turns window (the mock counts the whole request).
+    expect("IMAGESEEN 2" in bare,
+           "026 auto-attach: bare Enter sends the staged image (no text needed)")
+    os.write(afd2, b"\x03\x03")
+    read_all(afd2, 2.0)
+    _, a2status = os.waitpid(apid2, 0)
+    expect(os.WEXITSTATUS(a2status) == 0, "026 auto-attach: session exits clean")
+    aa_sess = glob.glob(img_root + "/sess2/*.json")
+    aa_text = open(aa_sess[0]).read() if aa_sess else ""
+    expect('"schema_version": 3' in aa_text,
+           "026 auto-attach: auto-staged image persists through the normal 026 path")
+
+    # 026 auto-attach off: config switch must fully suppress the staging.
+    subprocess.run(["rm", "-rf", img_root + "/cfg2", img_root + "/sess3"], check=False)
+    os.makedirs(img_root + "/cfg2", 0o700)
+    with open(img_root + "/cfg2/config.json", "w") as handle:
+        json.dump({"schema_version": 2, "providers": {},
+                   "active_provider": "", "image_auto_attach": False}, handle)
+    opid, ofd = pty.fork()
+    if opid == 0:
+        os.execve(os.path.abspath(binary), [binary, "run", "--new", "--cwd", aa_ws],
+                  dict(img_env, MINI_AGENT_CONFIG=img_root + "/cfg2/config.json",
+                       MINI_AGENT_SESSION_DIR=img_root + "/sess3",
+                       MINI_AGENT_TOOL_APPROVAL="off"))
+    set_pty_size(ofd, 24, 80)
+    read_all(ofd, 0.8)
+    os.write(ofd, b"READIMAGE open it again\r")
+    off_turn = strip_csi(read_all(ofd, 6.0))
+    expect("[auto]" not in off_turn,
+           "026 auto-attach: image_auto_attach=false stages nothing")
+    os.write(ofd, b"\x03\x03")
+    read_all(ofd, 2.0)
+    os.waitpid(opid, 0)
 
     os.write(ifd, b"\x03\x03")
     read_all(ifd, 2.0)

@@ -4186,6 +4186,17 @@ void test_image_input() {
         auto explicit_two = config_from_json(R"({"image_keep_turns": 2})", &parse_error);
         check(explicit_two.has_value() && explicit_two->image_keep_turns == 2,
               "config: explicit value loads");
+        // 026 auto-attach switch: default on and omitted from the file;
+        // only the explicit false persists; non-bool fails closed.
+        check(config_to_json(config).find("image_auto_attach") == std::string::npos,
+              "config: auto-attach default true stays omitted");
+        AppConfig off = config;
+        off.image_auto_attach = false;
+        auto off_back = config_from_json(config_to_json(off), &parse_error);
+        check(off_back.has_value() && !off_back->image_auto_attach,
+              "config: auto-attach off round-trips");
+        check(!config_from_json(R"({"image_auto_attach": 1})", &parse_error).has_value(),
+              "config: non-bool auto-attach rejected fail-closed");
     }
 
     // ---- TUI registry knows the command (Tab completion + listing)
@@ -4214,6 +4225,26 @@ void test_image_input() {
         const auto other = runtime.call(ToolCall{"1", "read_file", R"({"path":"notes.txt"})"},
                                         [] { return false; });
         check(!other.is_error, "file tool: text reads unaffected");
+        // 026 auto-attach: an IMAGE refusal carries the resolved path as a
+        // UI-only hint (the TUI offers to stage it); non-image binaries and
+        // successful reads never do.
+        const auto hinted = runtime.call(ToolCall{"1", "read_file", R"({"path":"shot.png"})"},
+                                         [] { return false; });
+        check(hinted.is_error && !hinted.image_path_hint.empty(),
+              "auto-attach: image refusal carries the path hint");
+        check(hinted.image_path_hint == (std::filesystem::path(root) / "shot.png").string() ||
+                  hinted.image_path_hint.find("shot.png") != std::string::npos,
+              "auto-attach: hint is the resolved shot.png path");
+        write_bytes(root / "blob.bin", std::string("\x01\x02\x00garbage", 10));
+        const auto blob = runtime.call(ToolCall{"1", "read_file", R"({"path":"blob.bin"})"},
+                                       [] { return false; });
+        check(blob.is_error && blob.image_path_hint.empty(),
+              "auto-attach: non-image binary carries no hint");
+        check(blob.text.find("NUL found") != std::string::npos,
+              "auto-attach: generic binary wording unchanged");
+        const auto text = runtime.call(ToolCall{"1", "read_file", R"({"path":"../README"})"},
+                                       [] { return false; });
+        check(text.image_path_hint.empty(), "auto-attach: successes carry no hint");
     }
 
     std::filesystem::remove_all(root);

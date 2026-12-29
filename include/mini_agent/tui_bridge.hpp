@@ -45,6 +45,10 @@ struct ToolRound {
     // v5 (design 011 5.6): when non-empty, the plain body highlights with
     // this language lexer (preview_file on a code file).
     std::string preview_lang;
+    // 026 auto-attach: image-refusal path hint forwarded from ToolResult --
+    // the main thread may stage it as a pending attachment (advisory only;
+    // the user's Enter stays the consent to send). Never model-visible.
+    std::string image_hint_path;
 };
 
 // Auto-deny budget for one approval request (design 008 section 5.4): the

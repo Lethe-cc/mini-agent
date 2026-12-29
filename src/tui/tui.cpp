@@ -403,6 +403,88 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                             {"servers", std::to_string(config.mcp_servers.size())},
                             {"builtin", tool_registry->empty() ? "no" : "yes"}});
 
+    // 026 auto-attach: a file tool refused an image ("images are
+    // user-attached only") -- stage THAT image for the next message so the
+    // user's next Enter carries it. Consent model: staging is visible
+    // ([auto] line), reversible (/image clear), and NOTHING sends without
+    // the user submitting a message. Reuses the exact /image rule set:
+    // workspace bounds, sniffing, budgets (image_stage_fits). The hint path
+    // came from the tool's own resolved path, so it is already inside the
+    // workspace; re-validation here is defense in depth, not trust.
+    auto auto_attach_image = [&](const std::string& resolved_path) {
+        if (!config.image_auto_attach)
+            return; // main-thread-only: start_turn consumes staging after the
+                    // worker join, so pending_images has a single writer here
+        std::string root_text = config.workspace;
+        if (root_text.empty()) {
+            std::error_code ec;
+            root_text = std::filesystem::canonical(std::filesystem::current_path(), ec).string();
+            if (ec)
+                return;
+        }
+        std::string image_error;
+        auto loaded = mini_agent::load_image_attachments(
+            std::filesystem::path(root_text), {resolved_path}, mini_agent::kMaxImagesPerTurn,
+            mini_agent::kMaxImageBytes, &image_error);
+        if (!loaded || loaded->empty()) {
+            screen.commit(tint(colors_enabled(), "2",
+                               "[hint] auto-attach skipped: " +
+                                   sanitize_display(image_error.empty() ? std::string("unreadable")
+                                                                        : image_error)));
+            return;
+        }
+        for (auto& attachment : *loaded) {
+            const bool already =
+                std::any_of(pending_images.begin(), pending_images.end(),
+                            [&](const mini_agent::ImageAttachment& staged) {
+                                return staged.display_path == attachment.display_path;
+                            });
+            if (already) {
+                screen.commit(tint(colors_enabled(), "2",
+                                   "[hint] " + sanitize_display(attachment.display_path) +
+                                       " already staged · /image shows the list"));
+                continue;
+            }
+            std::string fit_error;
+            if (!mini_agent::image_stage_fits(pending_images, attachment, &fit_error)) {
+                screen.commit(tint(
+                    colors_enabled(), "2",
+                    "[hint] auto-attach skipped: " +
+                        sanitize_display(fit_error.empty() ? std::string("unfit") : fit_error)));
+                continue;
+            }
+            screen.commit("[auto] " +
+                          sanitize_display(mini_agent::image_summary_line(attachment.display_path,
+                                                                          attachment.media_type,
+                                                                          attachment.raw_bytes)) +
+                          " staged for your next message · Enter sends · /image clear");
+            logger->event("image_auto_attach", {{"bytes", std::to_string(attachment.raw_bytes)}});
+            pending_images.push_back(std::move(attachment));
+        }
+    };
+    // 026 fix (D2) + auto-attach coexistence: a failed/interrupted turn hands
+    // its sent attachments back, but a mid-turn auto-attach may have staged
+    // NEW images into pending_images meanwhile. Merge (dedup by display
+    // path, per-turn gates re-applied) instead of replacing -- neither the
+    // user's staging nor the auto-staged offer may silently vanish.
+    auto restore_staged_images = [&](std::vector<mini_agent::ImageAttachment>& returned) {
+        for (auto& attachment : returned) {
+            const bool dup = std::any_of(pending_images.begin(), pending_images.end(),
+                                         [&](const mini_agent::ImageAttachment& staged) {
+                                             return staged.display_path == attachment.display_path;
+                                         });
+            if (dup)
+                continue;
+            std::string fit_error;
+            if (!mini_agent::image_stage_fits(pending_images, attachment, &fit_error)) {
+                screen.commit(tint(colors_enabled(), "2",
+                                   "[hint] returned image dropped (turn budget): " +
+                                       sanitize_display(attachment.display_path)));
+                continue;
+            }
+            pending_images.push_back(std::move(attachment));
+        }
+    };
     auto drain_tool_events = [&] {
         // 014: provider retries are metadata-only log events (no history
         // row -- the streaming state word already covers the wait).
@@ -426,6 +508,9 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                                                          round.executed, round.is_error,
                                                          round.elapsed_ms, round.result_bytes));
             tools_active = true;
+            // 026 auto-attach: offer the refused image right after its row.
+            if (!round.image_hint_path.empty())
+                auto_attach_image(round.image_hint_path);
         }
     };
 
@@ -1408,7 +1493,7 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                 // attachments return to /image staging (the message body was
                 // not stored either; resending repeats the same request).
                 if (!result.images_returned.empty()) {
-                    pending_images = std::move(result.images_returned);
+                    restore_staged_images(result.images_returned);
                     screen.commit(tint(colors_enabled(), "2",
                                        "[hint] " + std::to_string(pending_images.size()) +
                                            " staged image(s) kept for your next message"));
@@ -1424,7 +1509,7 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                 // stored nothing, so the images the user staged are not lost;
                 // without this the ↑-recalled retry silently sent text only.
                 if (!result.images_returned.empty()) {
-                    pending_images = std::move(result.images_returned);
+                    restore_staged_images(result.images_returned);
                     screen.commit(tint(colors_enabled(), "2",
                                        "[hint] " + std::to_string(pending_images.size()) +
                                            " staged image(s) kept for your next message"));

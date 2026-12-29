@@ -110,6 +110,13 @@ struct AppConfig {
     // bounds the rest, so a larger value is safe but rarely useful.
     // Env: MINI_AGENT_IMAGE_KEEP_TURNS.
     std::size_t image_keep_turns = 3;
+    // 026 auto-attach: when a file tool refuses an image ("images are user-
+    // attached only"), the TUI stages that image for the NEXT message and
+    // says so ([auto] line) -- the user's Enter stays the consent to send,
+    // /image clear undoes it. Purely a convenience: budgets, workspace
+    // bounds and fail-closed loading are identical to a manual /image.
+    // CLI ask ignores this (one-shot process). Env: none by design.
+    bool image_auto_attach = true;
     std::vector<McpServerConfig> mcp_servers;
 
     // v7 (design 013): named provider profiles are the only persisted LLM

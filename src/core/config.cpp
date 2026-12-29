@@ -369,6 +369,8 @@ std::string config_to_json(const AppConfig& config) {
     // persists as 0 (drop-on-commit), which the loader reads explicitly.
     if (config.image_keep_turns != 3)
         root["image_keep_turns"] = config.image_keep_turns;
+    if (!config.image_auto_attach) // default true: only the off switch persists
+        root["image_auto_attach"] = false;
     if (!config.mcp_servers.empty()) {
         root["mcp_servers"] = nlohmann::json::object();
         for (const auto& server : config.mcp_servers) {
@@ -536,6 +538,18 @@ std::optional<AppConfig> config_from_json(std::string_view text, std::string* er
     if (auto it = parsed.find("image_keep_turns");
         it != parsed.end() && it->is_number_integer() && it->get<int64_t>() >= 0)
         config.image_keep_turns = static_cast<std::size_t>(it->get<int64_t>());
+    // 026 auto-attach switch: strict boolean. A non-bool value fails the
+    // load (same fail-closed discipline as tool_allowlist), never a silent
+    // guess at what "auto" meant.
+    if (auto it = parsed.find("image_auto_attach"); it != parsed.end()) {
+        if (it->is_boolean())
+            config.image_auto_attach = it->get<bool>();
+        else {
+            if (error)
+                *error = "config image_auto_attach must be a boolean";
+            return std::nullopt;
+        }
+    }
 
     if (auto servers = parsed.find("mcp_servers");
         servers != parsed.end() && servers->is_object()) {

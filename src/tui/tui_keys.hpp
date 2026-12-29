@@ -315,6 +315,21 @@ LoopCtl dispatch_input_impl(Ctx& S, const char* buf, ssize_t n) {
                     }
                     S.composer.clear();
                     S.cursor = 0;
+                } else if (S.composer.empty() && !S.pending_images.empty() && !S.streaming &&
+                           !S.compact_running && !S.approval_pending()) {
+                    // 026 auto-attach follow-through: with attachments staged
+                    // (e.g. by the [auto] row after a read_file image refusal),
+                    // a BARE Enter sends them -- an image-only message is a
+                    // legal 026 turn ("look at this" with no text), and the
+                    // hint says "Enter sends". Queued/streaming/approval states
+                    // keep bare Enter inert (queueing an empty line would
+                    // strand the staging anyway).
+                    if (!S.config.complete()) {
+                        S.screen.commit("[error] LLM not configured ·" +
+                                        config_next_hint(S.config));
+                    } else {
+                        S.start_turn(std::string());
+                    }
                 } else if (!S.composer.empty()) {
                     std::string line;
                     line.swap(S.composer);

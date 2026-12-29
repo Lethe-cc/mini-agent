@@ -101,6 +101,9 @@ void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std
         round.is_error = tool_result.is_error;
         round.elapsed_ms = tool_result.elapsed_ms;
         round.result_bytes = tool_result.text.size();
+        // 026 auto-attach: forward the image-refusal hint (data, not
+        // behavior: the main thread decides whether to stage).
+        round.image_hint_path = tool_result.image_path_hint;
         // v5 (design 011): stage the human preview on the worker
         // (loop) thread right after execution -- the registry's
         // result_preview shares call()'s single-owner contract.
