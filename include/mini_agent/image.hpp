@@ -118,6 +118,13 @@ std::string image_summary_line(const ImagePart& part);
 // Human byte count for UI rows: "210 KiB" / "1.4 MiB" / raw below 1k.
 std::string format_byte_size(std::size_t bytes);
 
+// 027 M1 (vision capability, advisory): one-line warning when the models.dev
+// catalog lists `model` as text-only (vision == 0). Returns empty for vision
+// 1, unknown (-1) or an empty model id -- a catalog miss must never read as
+// a refusal (026 §9 D5). Pure: callers do the catalog lookup themselves so
+// assertions can run against the lookup_models_dev_tsv fixture seam.
+std::string image_capability_warning(std::string_view model, int vision);
+
 // Appends the model-visible "[attached image: ...]" marker lines to a user
 // message body and pushes the parts -- ONE place builds that text so the
 // CLI, the TUI and the file tool cannot drift apart. `content` may be

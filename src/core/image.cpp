@@ -347,6 +347,16 @@ std::string image_summary_line(const ImagePart& part) {
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
+std::string image_capability_warning(std::string_view model, int vision) {
+    if (vision != 0 || model.empty())
+        return {};
+    // Advisory wording on purpose: the catalog can lag the gateway, so this
+    // warns about a possible rejection instead of refusing the attachment.
+    return "model \"" + std::string(model) +
+           "\" is listed as text-only by the models.dev catalog; "
+           "the gateway may reject this image";
+}
+
 void attach_images(Message* message, std::vector<ImageAttachment> attachments) {
     if (message == nullptr || attachments.empty())
         return;

@@ -4156,6 +4156,49 @@ void test_image_input() {
     std::filesystem::remove_all(outside);
 }
 
+void test_027_vision_capability() {
+    // 027 M1: the catalog carries a tri-state vision column; parsing and
+    // the advisory warning are asserted against a fixed fixture via the
+    // lookup_models_dev_tsv seam (the embedded snapshot may be refreshed
+    // from live models.dev data at build time -- same discipline as
+    // test_v47_models_dev_catalog). Rows sorted by whole line.
+    const std::string_view fixture = "https://gw.test/v1\tgarbage-model\t1000\t100\tmaybe\n"
+                                     "https://gw.test/v1\tlegacy-model\t2000\t200\n"
+                                     "https://gw.test/v1\ttext-model\t3000\t300\t0\n"
+                                     "https://gw.test/v1\tunknown-model\t4000\t400\t-1\n"
+                                     "https://gw.test/v1\tvision-model\t5000\t500\t1\n";
+    const auto lookup = [&](std::string_view model) {
+        return mini_agent::lookup_models_dev_tsv(fixture, "https://gw.test/v1", model);
+    };
+    const auto vision = lookup("vision-model");
+    check(vision.has_value() && vision->vision == 1, "vision column 1 -> image input");
+    const auto text = lookup("text-model");
+    check(text.has_value() && text->vision == 0, "vision column 0 -> text-only");
+    const auto unknown = lookup("unknown-model");
+    check(unknown.has_value() && unknown->vision == -1, "vision column -1 -> unknown");
+    // Legacy 4-column rows (pre-027 snapshots) must parse as unknown, not
+    // as text-only: an empty field is not the literal "0".
+    const auto legacy = lookup("legacy-model");
+    check(legacy.has_value() && legacy->context == 2000 && legacy->vision == -1,
+          "legacy 4-column row -> vision unknown");
+    // Garbage in the fifth column stays unknown (strict literal match).
+    const auto garbage = lookup("garbage-model");
+    check(garbage.has_value() && garbage->vision == -1, "garbage vision column -> unknown");
+    // Context/output parsing is unaffected by the new column.
+    check(vision->context == 5000 && vision->output == 500, "limits still parse with 5 columns");
+
+    // Advisory warning: only a confirmed text-only listing speaks up.
+    const auto warn = mini_agent::image_capability_warning("text-model", 0);
+    check(warn.find("text-model") != std::string::npos &&
+              warn.find("text-only") != std::string::npos,
+          "text-only warning names the model and the listing");
+    check(mini_agent::image_capability_warning("vision-model", 1).empty(),
+          "vision-capable model -> no warning");
+    check(mini_agent::image_capability_warning("unknown-model", -1).empty(),
+          "unknown capability -> no warning (miss stays miss)");
+    check(mini_agent::image_capability_warning("", 0).empty(), "empty model id -> no warning");
+}
+
 void test_input_history() {
     // Design 023: sanitized unified ↑/↓ history + slash-line persistence.
     using mini_agent::tui::append_slash_history;
@@ -4319,6 +4362,7 @@ int main() {
     test_input_history();
     test_git_tools();
     test_image_input();
+    test_027_vision_capability();
     if (failures) {
         std::cerr << failures << " check(s) failed\n";
         return EXIT_FAILURE;

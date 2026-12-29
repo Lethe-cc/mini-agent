@@ -923,6 +923,7 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
             // discards three of them right after the send (the invariant
             // image.hpp documents). image_stage_fits shares the exact
             // kMaxImagesPerTurn / kMaxImageTurnBytes rule set.
+            bool staged_any = false;
             for (auto& attachment : *loaded) {
                 std::string fit_error;
                 if (!mini_agent::image_stage_fits(S.pending_images, attachment, &fit_error)) {
@@ -937,6 +938,19 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
                         attachment.display_path, attachment.media_type, attachment.raw_bytes)) +
                     " · staged, sent with your next message");
                 S.pending_images.push_back(std::move(attachment));
+                staged_any = true;
+            }
+            // 027 M1: one advisory warning per successful /image stage when
+            // the catalog lists the model as text-only. Misses stay silent
+            // (026 §9 D5); staging itself is never refused by the catalog.
+            if (staged_any) {
+                if (const auto limits = mini_agent::lookup_models_dev(S.config.current.base_url,
+                                                                      S.config.current.model)) {
+                    const auto warn = mini_agent::image_capability_warning(S.config.current.model,
+                                                                           limits->vision);
+                    if (!warn.empty())
+                        S.screen.commit("[warn] " + sanitize_display(warn));
+                }
             }
             return true;
         }

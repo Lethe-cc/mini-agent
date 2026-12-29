@@ -15,6 +15,10 @@ namespace mini_agent {
 struct ModelsDevLimits {
     long long context = 0;
     long long output = 0; // 0 = catalog unknown
+    // 027 M1: tri-state vision flag from modalities.input. 1 = image input
+    // listed, 0 = text-only, -1 = unknown (legacy row or missing field).
+    // Advisory only: a miss or -1 must never become a refusal (026 §9 D5).
+    int vision = -1;
 };
 
 // Returns the catalog row for (base_url, model), or nullopt on miss.

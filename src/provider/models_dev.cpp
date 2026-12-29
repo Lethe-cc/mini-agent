@@ -11,7 +11,7 @@ namespace {
 
 // One catalog row, pointing into the embedded TSV literal (static storage).
 struct Row {
-    std::string_view line; // "base\tmodel\tcontext\toutput"
+    std::string_view line; // "base\tmodel\tcontext\toutput\tvision"
 };
 
 std::vector<Row> parse_rows(std::string_view tsv) {
@@ -76,6 +76,14 @@ std::optional<ModelsDevLimits> match_rows(const std::vector<Row>& rows, std::str
     ModelsDevLimits limits;
     limits.context = parse_number(field(it->line, 2));
     limits.output = parse_number(field(it->line, 3));
+    // 027: strict literal match. Legacy 4-column rows yield an empty field
+    // and garbage stays unknown; parse_number would map "" to 0 and falsely
+    // brand the model text-only.
+    const auto vision = field(it->line, 4);
+    if (vision == "1")
+        limits.vision = 1;
+    else if (vision == "0")
+        limits.vision = 0;
     if (limits.context <= 0)
         return std::nullopt;
     return limits;

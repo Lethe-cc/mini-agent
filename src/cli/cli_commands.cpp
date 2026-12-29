@@ -25,6 +25,7 @@
 #include "mini_agent/image.hpp" // 026: --image attachments
 #include "mini_agent/log.hpp"
 #include "mini_agent/loop.hpp"
+#include "mini_agent/models_dev.hpp" // 027: advisory vision capability lookup
 #include "mini_agent/provider.hpp"
 #include "mini_agent/session.hpp"
 #include "mini_agent/tools.hpp"
@@ -228,6 +229,17 @@ int cmd_ask(int argc, char** argv) {
             std::cerr << mini_agent::image_summary_line(image.display_path, image.media_type,
                                                         image.raw_bytes)
                       << '\n';
+        }
+        // 027 M1: advisory capability check -- when the models.dev catalog
+        // lists the configured model as text-only, warn on stderr but still
+        // send (a miss or unknown flag stays silent; 026 §9 D5: the catalog
+        // never gates acceptance).
+        if (const auto limits =
+                mini_agent::lookup_models_dev(config.current.base_url, config.current.model)) {
+            const auto warn =
+                mini_agent::image_capability_warning(config.current.model, limits->vision);
+            if (!warn.empty())
+                std::cerr << "warning: " << warn << '\n';
         }
         logger.event("images", {{"attached", std::to_string(images.size())},
                                 {"bytes", std::to_string(total_bytes)}});
