@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "mini_agent/config.hpp"
+#include "mini_agent/file.hpp" // 028: FileAttachment staging + text blocks
 #include "mini_agent/loop.hpp"
 #include "mini_agent/provider.hpp"
 #include "mini_agent/tools.hpp"
@@ -40,6 +41,9 @@ struct TurnResult {
     // UI puts them back into /image staging so an immediate resend repeats
     // the SAME request instead of silently dropping the images.
     std::vector<ImageAttachment> images_returned;
+    // 028: same rule for staged text-file attachments (/attach) -- a failed or
+    // interrupted turn hands them back so the retry resends the same blocks.
+    std::vector<FileAttachment> files_returned;
 };
 
 struct TurnState {
@@ -67,7 +71,11 @@ struct TurnState {
 // screen/logger stay on the main thread. `chat` is the stored session chat
 // (run_turn commits to it only on success). `images` are the 026 attachments
 // the user staged for this turn (moved in; empty for a normal text turn).
+// `files` are the 028 text-file attachments staged via /attach (moved in):
+// split into pre-built `<file>` blocks on options.file_blocks; any image the
+// text channel sniffed out joins `images` before the split.
 void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std::string user_msg,
-                     std::vector<ImageAttachment> images = {});
+                     std::vector<ImageAttachment> images = {},
+                     std::vector<FileAttachment> files = {});
 
 } // namespace mini_agent::tui

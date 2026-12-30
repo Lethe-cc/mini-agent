@@ -64,6 +64,14 @@ struct TurnOptions {
     // loop appends them to the User message and mirrors a marker line into
     // its text body, so the transcript / /context / /compact keep working.
     std::vector<ImageAttachment> images;
+    // 028 (design 028 §5): text-file attachments for THIS turn's user message,
+    // pre-formatted into `<file path="...">...</file>` blocks (the loop already
+    // ran build_file_block via the loaders). Appended to the User message body
+    // AFTER the image marker lines, so content stays a plain string -- zero wire,
+    // schema or Provider change (the whole point of 028). Callers split a loaded
+    // FileAttachment set: images -> options.images (026 path, prune applies),
+    // text blocks -> options.file_blocks (this, orthogonal to prune_images).
+    std::vector<std::string> file_blocks;
     // 026: how many recent User turns keep image payloads once the turn is
     // committed (default 3, matching AppConfig; the current turn's rounds all
     // see the image because it rides the same staging copy). Older payloads

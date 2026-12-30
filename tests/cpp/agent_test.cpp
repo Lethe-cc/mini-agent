@@ -19,6 +19,7 @@
 #include "mini_agent/config.hpp"
 #include "mini_agent/context.hpp"
 #include "mini_agent/diff.hpp"
+#include "mini_agent/file.hpp"
 #include "mini_agent/highlight.hpp"
 #include "mini_agent/image.hpp"
 #include "mini_agent/log.hpp"
@@ -3823,6 +3824,32 @@ class ImageRecordingProvider final : public mini_agent::Provider {
     std::vector<std::size_t> seen_images_;
 };
 
+// 028: records the FIRST user message body per complete_chat so a turn's
+// inline `<file>` blocks can be asserted at the wire boundary.
+class FileRecordingProvider final : public mini_agent::Provider {
+  public:
+    std::string complete(const mini_agent::Chat&, const std::function<void(std::string_view)>&,
+                         const mini_agent::ShouldAbort&) override {
+        return "unused";
+    }
+    mini_agent::CompletionResult
+    complete_chat(const mini_agent::Chat& chat, const std::string&,
+                  const std::function<void(std::string_view)>& on_delta,
+                  const mini_agent::ShouldAbort&) override {
+        for (const auto& message : chat.messages()) {
+            if (message.role == mini_agent::Role::User) {
+                seen_bodies_.push_back(message.content);
+                break;
+            }
+        }
+        mini_agent::CompletionResult result;
+        result.text = "seen";
+        on_delta(result.text);
+        return result;
+    }
+    std::vector<std::string> seen_bodies_;
+};
+
 } // namespace
 
 void test_image_input() {
@@ -4351,12 +4378,17 @@ void test_image_input() {
 
     // ---- TUI registry knows the command (Tab completion + listing)
     {
-        const auto matches = tui::slash_matches("/im");
-        check(matches.size() == 1 && matches[0] == "/image", "tui: /image completes");
+        // 028 (Q4): /attach is the surfaced command; /image is a hidden alias
+        // (still dispatches, but absent from Tab completion + the "/" listing).
+        const auto matches = tui::slash_matches("/at");
+        check(matches.size() == 1 && matches[0] == "/attach", "tui: /attach completes");
         const auto commands = tui::slash_commands();
-        check(std::find(commands.begin(), commands.end(), std::string_view("/image")) !=
+        check(std::find(commands.begin(), commands.end(), std::string_view("/attach")) !=
                   commands.end(),
-              "tui: /image registered");
+              "tui: /attach registered");
+        check(std::find(commands.begin(), commands.end(), std::string_view("/image")) ==
+                  commands.end(),
+              "tui: /image is a hidden alias (not listed)");
     }
 
     // ---- file tool: an image is named as an image, not as "use run_bash"
@@ -4432,6 +4464,276 @@ void test_image_input() {
         check(big_prev.is_error && !big_prev.image_path_hint.empty() &&
                   big_prev.text.find("image file") != std::string::npos,
               "preview_file: oversized image routes to the hint too");
+    }
+
+    std::filesystem::remove_all(root);
+    std::filesystem::remove_all(outside);
+}
+
+// 028 (file attachments): pure loader/validator + text inlining. Mirrors the
+// test_image_input fixture layout. Covers the §8 acceptance matrix: the sniff
+// diversion, head+tail truncation with the UTF-8 boundary rule, budget group
+// failure, empty skip, block ordering, and the byte-identical text-only hooks.
+void test_file_attachments() {
+    using namespace mini_agent;
+
+    // ---- strict UTF-8 validator (fail-closed, no lossy guessing)
+    check(is_valid_utf8(""), "utf8: empty is valid");
+    check(is_valid_utf8("hello"), "utf8: ascii valid");
+    check(is_valid_utf8("你好"), "utf8: 3-byte cjk valid");
+    check(is_valid_utf8(std::string("\xF0\x9F\x98\x80", 4)), "utf8: 4-byte emoji valid");
+    check(!is_valid_utf8(std::string("\x80" "abc", 4)), "utf8: lone continuation rejected");
+    check(!is_valid_utf8(std::string("\xC3\x28", 2)), "utf8: bad continuation rejected");
+    check(!is_valid_utf8(std::string("\xE2\x28\xA1", 3)), "utf8: broken 3-byte rejected");
+    check(!is_valid_utf8(std::string("\xC0\x80", 2)), "utf8: overlong (U+0000) rejected");
+    check(!is_valid_utf8(std::string("\xE0\x80\x80", 3)), "utf8: overlong 3-byte rejected");
+    check(!is_valid_utf8(std::string("\xED\xA0\x80", 3)), "utf8: surrogate D800 rejected");
+    check(!is_valid_utf8(std::string("\xF4\x90\x80\x80", 4)), "utf8: > U+10FFFF rejected");
+    check(!is_valid_utf8(std::string("\xF0\x80\x80\x80", 4)), "utf8: overlong 4-byte rejected");
+    check(!is_valid_utf8(std::string("\xE2\x82", 2)), "utf8: truncated tail rejected");
+
+    // ---- boundary helpers: never split a multi-byte sequence
+    const std::string seq = "ab" + std::string("\xE4\xBD\xA0") + "cd"; // '你' at offset 2..4
+    check(utf8_boundary_back(seq, 3) == 2, "boundary: back out of a 3-byte seq");
+    check(utf8_boundary_back(seq, 2) == 2, "boundary: already clean stays");
+    check(utf8_boundary_forward(seq, 3) == 5, "boundary: forward out of a 3-byte seq");
+    check(utf8_boundary_forward(seq, 2) == 2, "boundary: forward on a lead is a no-op");
+
+    // ---- fixtures (same discipline as test_image_input)
+    const auto tag = generate_session_id();
+    const auto root = std::filesystem::temp_directory_path() / ("mini_agent_file_" + tag);
+    const auto outside = std::filesystem::temp_directory_path() / ("mini_agent_file_out_" + tag);
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    std::filesystem::create_directories(outside, ec);
+    auto write_bytes = [](const std::filesystem::path& path, const std::string& bytes) {
+        std::ofstream stream(path, std::ios::binary);
+        stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    };
+    write_bytes(root / "note.md", "# title\nhello file\n");
+    write_bytes(root / "shot.png", png_bytes(64));
+    write_bytes(root / "big.txt", std::string(kMaxFileBytes + 4096, 'x'));
+    write_bytes(root / "empty.txt", "");
+    write_bytes(root / "bin.dat", std::string("ok\x00hidden", 9));
+    write_bytes(root / "gbk.dat", std::string("\xC4\xE3\xBA\xC3", 4)); // GBK "你好", invalid UTF-8
+    write_bytes(outside / "elsewhere.md", "secret");
+
+    // ---- diversion matrix
+    std::string error;
+    auto text = load_file_attachment(root, "note.md", &error);
+    check(text.has_value(), (std::string("file: text loads: ") + error).c_str());
+    if (text) {
+        check(!text->is_image, "file: text classified as text");
+        check(text->display_path == "note.md", "file: display path relative");
+        check(text->text == "# title\nhello file\n", "file: content verbatim");
+        check(text->truncated_bytes == 0, "file: small file not truncated");
+    }
+    auto img = load_file_attachment(root, "shot.png", &error);
+    check(img.has_value() && img->is_image, "file: image sniffs to the 026 channel");
+    if (img) {
+        check(img->image.media_type == "image/png", "file: image media sniffed");
+        check(img->text.empty(), "file: image carries no inline text");
+    }
+    check(!load_file_attachment(root, "empty.txt", &error).has_value() && error.empty(),
+          "file: empty is a skip (nullopt + empty error, not a failure)");
+    check(!load_file_attachment(root, "bin.dat", &error).has_value() &&
+              error.find("binary file") != std::string::npos,
+          "file: NUL bytes rejected as binary");
+    check(!load_file_attachment(root, "gbk.dat", &error).has_value() &&
+              error.find("UTF-8") != std::string::npos,
+          "file: invalid UTF-8 rejected (no lossy guess)");
+    check(!load_file_attachment(root, "missing.md", &error).has_value(),
+          "file: missing path rejected");
+    check(!load_file_attachment(root, "nonexistent_dir", &error).has_value(),
+          "file: a directory is reported via a non-empty error");
+    check(!load_file_attachment(root, "../mini_agent_file_out_" + tag + "/elsewhere.md", &error)
+               .has_value() &&
+              error.find("workspace") != std::string::npos,
+          "file: parent traversal rejected");
+    check(!load_file_attachment(root, (outside / "elsewhere.md").string(), &error).has_value(),
+          "file: absolute outside-workspace path rejected");
+    check(!load_file_attachment(root, "", &error).has_value(), "file: empty path rejected");
+
+    // ---- truncation: 65 KiB+ file -> block <= kMaxFileBytes WITH a tail
+    {
+        std::string err;
+        auto big = load_file_attachment(root, "big.txt", &err);
+        check(big.has_value(), (std::string("trunc: big file loads: ") + err).c_str());
+        if (big) {
+            check(!big->head_only, "trunc: tail recovered via seek (not head-only)");
+            check(big->text.size() <= kMaxFileBytes, "trunc: block stays within the per-file cap");
+            check(big->text.find("truncated") != std::string::npos,
+                  "trunc: block names the truncation");
+            check(big->text.find("bytes omitted") != std::string::npos,
+                  "trunc: marker carries the omitted count");
+            check(big->truncated_bytes > 0, "trunc: omitted byte count recorded");
+            // head + tail both present: the tail x's reach the file end.
+            const std::string block = build_file_block(*big);
+            check(block.rfind("x") != std::string::npos, "trunc: the tail bytes survived");
+            check(block.front() == '<' && block.rfind("</file>") != std::string::npos,
+                  "trunc: block is wrapped <file>...</file>");
+        }
+    }
+    // UTF-8 boundary: a multi-byte char straddling the head cut is dropped,
+    // never left as a lone fragment (the dump() crash 028 §4.2 forbids).
+    {
+        std::string multibyte;
+        multibyte.append(kMaxFileBytes - 1, 'a'); // head cut lands 1 byte into...
+        multibyte += std::string("\xE4\xBD\xA0");  // ...a 3-byte char spanning the boundary
+        multibyte.append(4096, 'z');               // forces oversized + a real tail
+        write_bytes(root / "mb.txt", multibyte);
+        std::string err;
+        auto mb = load_file_attachment(root, "mb.txt", &err);
+        check(mb.has_value(), (std::string("utf8cut: loads: ") + err).c_str());
+        if (mb)
+            check(is_valid_utf8(mb->text), "utf8cut: truncated block is still valid UTF-8");
+    }
+
+    // ---- build_file_block: verbatim text, and images produce nothing
+    {
+        FileAttachment t;
+        t.display_path = "src/a.cpp";
+        t.text = "int main(){}";
+        const auto block = build_file_block(t);
+        check(block == "<file path=\"src/a.cpp\">\nint main(){}\n</file>",
+              "block: exact shape with trailing newline before </file>");
+        FileAttachment im;
+        im.is_image = true;
+        check(build_file_block(im).empty(), "block: an image never inlines");
+    }
+
+    // ---- batch budget: count + total, fail-closed listing every problem
+    {
+        std::vector<std::string> many(9, "note.md"); // > kMaxFilesPerTurn (8)
+        std::string err;
+        check(!load_file_attachments(root, many, kMaxFilesPerTurn, &err).has_value() &&
+                  err.find("too many files") != std::string::npos,
+              "batch: count gate rejects before loading");
+        std::vector<std::string> two_bad = {"bin.dat", "gbk.dat"};
+        check(!load_file_attachments(root, two_bad, kMaxFilesPerTurn, &err).has_value(),
+              "batch: one bad path rejects the whole group");
+        check(err.find("binary file") != std::string::npos &&
+                  err.find("UTF-8") != std::string::npos,
+              "batch: error lists EVERY problem, not just the first");
+        check(load_file_attachments(root, {}, kMaxFilesPerTurn, &err).has_value(),
+              "batch: empty list is not an error");
+    }
+    // Empty-file skip surfaces via skipped_empty (echoed, never silent).
+    {
+        std::string err;
+        std::vector<std::string> skipped;
+        auto loaded = load_file_attachments(root, {"note.md", "empty.txt"}, kMaxFilesPerTurn, &err,
+                                            &skipped);
+        check(loaded.has_value() && loaded->size() == 1, "batch: empty skipped, real file kept");
+        check(skipped.size() == 1 && skipped[0] == "empty.txt",
+              "batch: skipped_empty names the dropped path");
+    }
+
+    // ---- file_stage_fits: the per-turn text gates for one-at-a-time staging
+    {
+        std::vector<FileAttachment> staged;
+        FileAttachment one;
+        one.display_path = "a.md";
+        one.text = std::string(1024, 'a');
+        check(file_stage_fits(staged, one) , "fits: first file accepted");
+        for (int i = 0; i < static_cast<int>(kMaxFilesPerTurn); ++i) {
+            FileAttachment copy = one;
+            copy.display_path = "f" + std::to_string(i);
+            staged.push_back(std::move(copy));
+        }
+        std::string fit_err;
+        FileAttachment ninth = one;
+        ninth.display_path = "ninth";
+        check(!file_stage_fits(staged, ninth, &fit_err) &&
+                  fit_err.find("files per message") != std::string::npos,
+              "fits: count gate refuses the over-limit stage");
+    }
+
+    // ---- attach_files / split: image markers first, then text blocks in order
+    {
+        FileAttachment t1, t2, im;
+        t1.display_path = "one.txt";
+        t1.text = "ONE";
+        t2.display_path = "two.txt";
+        t2.text = "TWO";
+        im.is_image = true;
+        im.image.media_type = "image/png";
+        im.image.data_b64 = base64_encode(png_bytes(16));
+        im.image.raw_bytes = png_bytes(16).size();
+        im.image.display_path = "shot.png";
+
+        Message msg;
+        msg.role = Role::User;
+        msg.content = "look at these";
+        attach_files(&msg, {std::move(t1), std::move(im), std::move(t2)});
+        // image marker line comes first (026 attach_images), then the text
+        // blocks in the order they were passed (one before two).
+        const auto at_image = msg.content.find("[image] shot.png");
+        const auto at_one = msg.content.find("<file path=\"one.txt\"");
+        const auto at_two = msg.content.find("<file path=\"two.txt\"");
+        check(msg.content.rfind("look at these", 0) == 0, "attach: user text stays first");
+        check(at_image != std::string::npos && at_one != std::string::npos &&
+                  at_two != std::string::npos,
+              "attach: marker + both blocks all present");
+        check(at_image < at_one && at_one < at_two,
+              "attach: image marker precedes text blocks, blocks keep arg order");
+        check(msg.images.size() == 1, "attach: image routed to the parts vector");
+
+        auto split = split_file_attachments({});
+        check(split.images.empty() && split.blocks.empty(), "split: empty set is empty");
+    }
+
+    // ---- file_summary_line never leaks content
+    {
+        FileAttachment t;
+        t.display_path = "note.md";
+        t.text = "SECRET BODY";
+        const auto line = file_summary_line(t);
+        check(line.find("[file]") != std::string::npos &&
+                  line.find("note.md") != std::string::npos &&
+                  line.find("SECRET") == std::string::npos,
+              "summary: names path/size, never the body");
+    }
+
+    // ---- serialization / wire: inline text is plain content (zero change)
+    {
+        Chat plain;
+        plain.add(Message{Role::User, "hi", std::nullopt, {}});
+        // The 026 "text-only request byte-identical" hook extended: adding a
+        // text block only changes the string body, never adds an images field.
+        Chat blocked;
+        Message bu;
+        bu.role = Role::User;
+        bu.content = "q";
+        FileAttachment bt;
+        bt.display_path = "a.txt";
+        bt.text = "A";
+        attach_files(&bu, {std::move(bt)});
+        blocked.add(std::move(bu));
+        check(chat_to_json(blocked).find("\"images\"") == std::string::npos,
+              "wire: a text-only attachment carries no images field");
+        const auto body = preview_chat_request_body(blocked, "m", "");
+        check(body.find("<file path=\\\"a.txt\\\"") != std::string::npos &&
+                  body.find("\"images\"") == std::string::npos &&
+                  body.find("image_url") == std::string::npos,
+              "wire: block is inside the string content, no multimodal parts");
+    }
+
+    // ---- loop: run_turn appends file_blocks to the user body (wire boundary)
+    {
+        Chat chat;
+        FileRecordingProvider provider;
+        TurnOptions options;
+        options.file_blocks = {"<file path=\"x.txt\">\nBODY\n</file>"};
+        check(run_turn(chat, provider, "question", [](std::string_view) {}, [] { return false; },
+                       options) == "seen",
+              "loop: turn with a file block completes");
+        check(!provider.seen_bodies_.empty() &&
+                  provider.seen_bodies_[0].find("question") == 0 &&
+                  provider.seen_bodies_[0].find("<file path=\"x.txt\">") != std::string::npos,
+              "loop: block appended after the user text");
+        check(chat.messages()[0].content.find("<file path=\"x.txt\">") != std::string::npos,
+              "loop: block lands in the stored history (transcript stays honest)");
     }
 
     std::filesystem::remove_all(root);
@@ -4644,6 +4946,7 @@ int main() {
     test_input_history();
     test_git_tools();
     test_image_input();
+    test_file_attachments();
     test_026_mid_turn_injection();
     test_027_vision_capability();
     test_027_vision_rejection();

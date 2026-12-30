@@ -13,7 +13,7 @@
 namespace mini_agent::tui {
 
 void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std::string user_msg,
-                     std::vector<ImageAttachment> images) {
+                     std::vector<ImageAttachment> images, std::vector<FileAttachment> files) {
     auto provider_config = turn_config.to_provider();
     provider_config.reasoning_live = &S.reasoning_live; // v4.11 panel
     // 027 M2: the live flag lives on TurnState (owner = main thread); the
@@ -142,6 +142,9 @@ void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std
     ActualReasoning turn_reasoning; // v4.2
     turn_options.reasoning_out = &turn_reasoning;
     turn_options.budget_exhausted_out = &r.budget_exhausted; // 2026-12-23 fix
+    // 028: keep the pre-split staging so the failure path can hand it back
+    // (options.file_blocks is one-way: blocks cannot rebuild a FileAttachment).
+    std::vector<FileAttachment> files_echo = files;
     try {
         // v4.17 (copy-on-write thread boundary): run_turn takes
         // the stored chat by reference and commits the whole turn
@@ -157,6 +160,19 @@ void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std
         // 026: attachments ride the turn's User message (design 026 §4);
         // the loop prunes payloads at the commit boundary.
         turn_options.images = std::move(images);
+        // 028: text-file blocks ride the same User message (design 028 §5).
+        // The main-thread /attach dispatcher already split by sniff, so `files`
+        // carries text attachments (an image that slipped through rejoins
+        // options.images below -- split_file_attachments stays the ONE place a
+        // FileAttachment becomes wire-bound material). files_echo (hoisted
+        // above the try) preserves the staging for the failure path.
+        if (!files.empty()) {
+            auto split = split_file_attachments(std::move(files));
+            turn_options.file_blocks = std::move(split.blocks);
+            if (!split.images.empty())
+                turn_options.images.insert(turn_options.images.end(), split.images.begin(),
+                                           split.images.end());
+        }
         turn_options.image_keep_turns = turn_config.image_keep_turns;
         turn_options.auto_attach_tool_images = turn_config.image_auto_attach; // 026 D8
         turn_options.images_pruned_out = &r.images_pruned;
@@ -182,6 +198,11 @@ void run_turn_worker(TurnState& S, const AppConfig& turn_config, Chat& chat, std
     // provider rounds.
     if (!r.ok && !turn_options.images.empty())
         r.images_returned = std::move(turn_options.images);
+    // 028: the same rule for staged text files -- a turn that never committed
+    // hands them back so the ↑-recalled retry resends the identical blocks.
+    // Restored from the pre-split copy (options.file_blocks is one-way).
+    if (!r.ok && !files_echo.empty())
+        r.files_returned = std::move(files_echo);
     S.result = std::move(r);
     S.turn_done = true;
 }

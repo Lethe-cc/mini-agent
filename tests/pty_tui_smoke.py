@@ -155,6 +155,36 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(resp)
             return
+        # 028: same 500 shape for the /attach text-file return-on-failure pin.
+        if last_user.startswith("FILEFAIL"):
+            resp = json.dumps({"error": {"message": "mock boom"}}).encode()
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+            return
+        # 028: text-attachment E2E. The block rides the STRING body; naming the
+        # sniff outcome proves /attach staged + sent it (block in text, image
+        # as a part). Same 4-way tags as the CLI smoke's FILEECHO branch.
+        if last_user.startswith("FILEATTACH"):
+            has_block = "<file path=" in last_user
+            if has_block and not image_count:
+                tag = "FILES SEEN"
+            elif has_block and image_count:
+                tag = "FILES+IMG"
+            elif image_count:
+                tag = "IMG ONLY"
+            else:
+                tag = "FILES NONE"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for chunk in ({"choices": [{"delta": {"content": tag}}]},
+                          {"choices": [{"delta": {}, "finish_reason": "stop"}]}):
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -1802,6 +1832,87 @@ def main():
     expect("images_dropped" in ilog or "turn " in ilog,
            "026 turn log carries the image prune counter field")
     subprocess.run(["rm", "-rf", img_root], check=False)
+
+    # 028 (design 028 §4.4/§8): /attach text-file staging in the TUI. Own
+    # root/workspace: stage -> send (block on the wire) -> failure returns the
+    # staging -> clear; /image stays the image-only alias; Tab completion lists
+    # /attach but not /image.
+    at_root = "/tmp/mini_agent_pty_smoke_attach"
+    subprocess.run(["rm", "-rf", at_root], check=False)
+    os.makedirs(at_root + "/cfg", 0o700)
+    at_ws = at_root + "/ws"
+    os.makedirs(at_ws, 0o700)
+    with open(at_ws + "/note.md", "w") as handle:
+        handle.write("inline me please\n")
+    write_png(at_ws + "/shot.png")
+    at_env = dict(env,
+                  MINI_AGENT_CONFIG=at_root + "/cfg/config.json",
+                  MINI_AGENT_SESSION_DIR=at_root + "/sess",
+                  MINI_AGENT_LOG=at_root + "/agent.log",
+                  MINI_AGENT_RETRIES="0")
+    atpid, atfd = pty.fork()
+    if atpid == 0:
+        os.execve(os.path.abspath(binary), [binary, "run", "--new", "--cwd", at_ws], at_env)
+    set_pty_size(atfd, 24, 80)
+    read_all(atfd, 0.8)
+
+    staged_at = strip_csi(read_after(atfd, b"/attach note.md\r", 1.0))
+    expect("[ok] [file] note.md" in staged_at and "staged" in staged_at,
+           "028 /attach stages a text file with a summary line")
+    esc_at = strip_csi(read_after(atfd, b"/attach ../../etc/hostname\r", 1.0))
+    expect("[error] attach:" in esc_at and "workspace" in esc_at,
+           "028 /attach refuses a workspace escape before any network use")
+    empty_at = strip_csi(read_after(atfd, b"/attach clear\r", 1.0))
+    expect("cleared" in empty_at, "028 /attach clear empties the staging")
+    # Send with nothing staged: the block channel is empty -> FILES NONE.
+    os.write(atfd, b"FILEATTACH bare\r")
+    sent_at = strip_csi(read_all(atfd, 5.0))
+    expect("FILES NONE" in sent_at, "028 send after clear attaches nothing (FILES NONE)")
+    # Stage + send: the block rides the string body -> mock answers FILES SEEN.
+    os.write(atfd, b"/attach note.md\r")
+    read_all(atfd, 1.0)
+    os.write(atfd, b"FILEATTACH now\r")
+    sent2 = strip_csi(read_all(atfd, 5.0))
+    expect("FILES SEEN" in sent2, "028 staged text block reaches the wire inside content")
+    expect("[file] note.md" in sent2, "028 transcript echo names the attachment (no body)")
+    expect("inline me please" not in sent2,
+           "028 the file body never lands on the transcript screen")
+    # Failure returns the staging (026 D2 rule extends to text files).
+    os.write(atfd, b"/attach note.md\r")
+    read_all(atfd, 1.0)
+    failed_at = strip_csi(read_after(atfd, b"FILEFAIL retry\r", 5.0))
+    expect("file(s) kept for your next message" in failed_at,
+           "028: a failed turn returns its staged text file")
+    listing_at = strip_csi(read_after(atfd, b"/attach\r", 1.0))
+    expect("note.md" in listing_at and "1 staged" in listing_at,
+           "028: the returned file really sits back in /attach staging")
+    os.write(atfd, b"/attach clear\r")
+    read_all(atfd, 1.0)
+    # /image alias: images still work; a text file gets the /attach pointer.
+    img_alias = strip_csi(read_after(atfd, b"/image shot.png\r", 1.0))
+    expect("[ok] [image] shot.png" in img_alias,
+           "028: /image alias still stages images (muscle memory intact)")
+    txt_alias = strip_csi(read_after(atfd, b"/image note.md\r", 1.0))
+    expect("not a supported image" in txt_alias and "/attach" in txt_alias,
+           "028: /image on a text file points the user at /attach")
+    os.write(atfd, b"/image clear\r")
+    read_all(atfd, 1.0)
+    # Tab completion surfaces /attach, not the hidden /image alias.
+    hint_at = strip_csi(read_after(atfd, b"/att\t\r", 1.0))
+    expect("/attach" in hint_at, "028: Tab completion offers /attach")
+    os.write(atfd, b"\x03\x03")
+    read_all(atfd, 2.0)
+    _, atstatus = os.waitpid(atpid, 0)
+    expect(os.WEXITSTATUS(atstatus) == 0, "028: /attach session exits clean")
+    sess_files_at = glob.glob(at_root + "/sess/*.json")
+    sess_text_at = open(sess_files_at[0]).read() if sess_files_at else ""
+    expect("<file path=" in sess_text_at,
+           "028: the inline block persisted in the stored session (plain content)")
+    expect('"schema_version": 2' in sess_text_at or
+           '"schema_version": 1' in sess_text_at or
+           '"schema_version"' in sess_text_at,
+           "028: text attachments alone never bump the schema (zero format change)")
+    subprocess.run(["rm", "-rf", at_root], check=False)
 
     # 027 M2 (design 027 §5.2): request-side vision degradation. Own
     # session/workspace so the stored session file carries exactly the

@@ -93,6 +93,10 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
     // and cleared by it (also cleared on a session switch). Payloads live in
     // memory only until run_turn commits them into the history.
     std::vector<mini_agent::ImageAttachment> pending_images;
+    // 028 (design 028 §4.4): text files staged by /attach (sniffed non-image),
+    // sent with the NEXT turn and cleared by it (also on a session switch).
+    // Same lifecycle as pending_images; budgets are separate (kMaxFile*).
+    std::vector<mini_agent::FileAttachment> pending_files;
     // 027 M2: the degraded-route hint shows once per route (re-armed when
     // images_unsupported resets on a model/profile switch).
     bool vision_notice_shown = false;
@@ -486,6 +490,27 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
             pending_images.push_back(std::move(attachment));
         }
     };
+    // 028: same return rule for staged text files. Dedup by display path,
+    // re-apply the per-turn text gates -- a mid-turn /attach could have added
+    // files while the failed turn ran, so merge rather than replace.
+    auto restore_staged_files = [&](std::vector<mini_agent::FileAttachment>& returned) {
+        for (auto& attachment : returned) {
+            const bool dup = std::any_of(pending_files.begin(), pending_files.end(),
+                                         [&](const mini_agent::FileAttachment& staged) {
+                                             return staged.display_path == attachment.display_path;
+                                         });
+            if (dup)
+                continue;
+            std::string fit_error;
+            if (!mini_agent::file_stage_fits(pending_files, attachment, &fit_error)) {
+                screen.commit(tint(colors_enabled(), "2",
+                                   "[hint] returned file dropped (turn budget): " +
+                                       sanitize_display(attachment.display_path)));
+                continue;
+            }
+            pending_files.push_back(std::move(attachment));
+        }
+    };
     auto drain_tool_events = [&] {
         // 014: provider retries are metadata-only log events (no history
         // row -- the streaming state word already covers the wait).
@@ -581,6 +606,8 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
             worker.join();
         std::vector<mini_agent::ImageAttachment> images;
         images.swap(pending_images); // staging belongs to the send that used it
+        std::vector<mini_agent::FileAttachment> files;
+        files.swap(pending_files); // 028: text files stage the same way
         config_snapshot = config; // refresh after join, before worker start
         last_user = text;
         // 026: the transcript echo shows what was attached (paths only --
@@ -591,6 +618,13 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                 last_user.push_back('\n');
             last_user += mini_agent::image_summary_line(image.display_path, image.media_type,
                                                         image.raw_bytes);
+        }
+        // 028: text files echo a `[file] path · text · size` line too (the
+        // inlined block itself is not echoed -- the transcript stays a summary).
+        for (const auto& file : files) {
+            if (!last_user.empty())
+                last_user.push_back('\n');
+            last_user += mini_agent::file_summary_line(file);
         }
         bridge.reset_turn();
         abort_requested = false;
@@ -616,8 +650,10 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
         // parks them in the bridge (data, not a logger pointer): /log may
         // reassign `logger` mid-turn, and only the main thread touches it.
         worker = std::thread([&, turn_config, user_msg = std::move(user),
-                              turn_images = std::move(images)]() mutable {
-            run_turn_worker(S, turn_config, session.chat, user_msg.content, std::move(turn_images));
+                              turn_images = std::move(images),
+                              turn_files = std::move(files)]() mutable {
+            run_turn_worker(S, turn_config, session.chat, user_msg.content, std::move(turn_images),
+                            std::move(turn_files));
         });
     };
 
@@ -942,6 +978,7 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
         decltype(cursor)& cursor;
         decltype(last_user)& last_user;
         decltype(pending_images)& pending_images;
+        decltype(pending_files)& pending_files;
         decltype(pending)& pending;
         decltype(history)& history;
         decltype(hist_pos)& hist_pos;
@@ -1046,6 +1083,7 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                 cursor,
                 last_user,
                 pending_images,
+                pending_files,
                 pending,
                 history,
                 hist_pos,
@@ -1507,6 +1545,13 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                                        "[hint] " + std::to_string(pending_images.size()) +
                                            " staged image(s) kept for your next message"));
                 }
+                // 028 fix: same rule for /attach text files.
+                if (!result.files_returned.empty()) {
+                    restore_staged_files(result.files_returned);
+                    screen.commit(tint(colors_enabled(), "2",
+                                       "[hint] " + std::to_string(pending_files.size()) +
+                                           " staged file(s) kept for your next message"));
+                }
             } else {
                 logger->event("turn", {{"status", "error"},
                                        {"elapsed_ms", std::to_string(elapsed_ms)},
@@ -1522,6 +1567,13 @@ int run_loop(AppConfig& config, Session& session, SessionStore& store, const Tui
                     screen.commit(tint(colors_enabled(), "2",
                                        "[hint] " + std::to_string(pending_images.size()) +
                                            " staged image(s) kept for your next message"));
+                }
+                // 028 fix: same rule for /attach text files.
+                if (!result.files_returned.empty()) {
+                    restore_staged_files(result.files_returned);
+                    screen.commit(tint(colors_enabled(), "2",
+                                       "[hint] " + std::to_string(pending_files.size()) +
+                                           " staged file(s) kept for your next message"));
                 }
                 // v4: a 400 right after we started sending reasoning_effort
                 // is most likely the gateway rejecting the field -- name the

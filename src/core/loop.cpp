@@ -1,5 +1,6 @@
 #include "mini_agent/loop.hpp"
 
+#include "mini_agent/file.hpp"  // 028: append_file_blocks (TurnOptions::file_blocks)
 #include "mini_agent/image.hpp" // 026: attach_images / prune_images
 
 #include <chrono>
@@ -71,6 +72,11 @@ std::string run_turn(Chat& chat, Provider& provider, std::string_view user_input
     // anything about images.
     if (!options.images.empty())
         attach_images(&user, options.images);
+    // 028 (design 028 §5): text-file blocks append AFTER the image markers,
+    // inline into the same body. Content stays a plain string -- the request,
+    // storage and export paths are untouched (zero wire/schema change).
+    if (!options.file_blocks.empty())
+        append_file_blocks(&user, options.file_blocks);
 
     // Outgoing history = stored history + this user message. The stored
     // chat is only mutated once the whole turn (all tool rounds included)

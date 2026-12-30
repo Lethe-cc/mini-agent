@@ -2,6 +2,7 @@
 // TUI slash dispatcher (019 P4 / §8). Template over run_loop context.
 #include "mini_agent/config.hpp"
 #include "mini_agent/context.hpp"
+#include "mini_agent/file.hpp"  // 028: /attach staging (text + sniffed images)
 #include "mini_agent/highlight.hpp"
 #include "mini_agent/image.hpp" // 026: /image staging
 #include "mini_agent/log.hpp"
@@ -41,7 +42,7 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
             S.screen.commit("          /version (build identity: version · commit · built)");
             S.screen.commit("          /sidebar on|off (tree + changed files)");
             S.screen.commit("          /preview <path> (show a file; .md renders)");
-            S.screen.commit("          /image <path> (attach to next message; /image clear)");
+            S.screen.commit("          /attach <path> (text or image; /image = images only)");
             S.screen.commit("          /shell [cmd] (leave the terminal to a shell)");
             S.screen.commit("          /exit");
             S.screen.commit("Each of /provider /login /model saves on its own;");
@@ -601,6 +602,11 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
                 S.pending_images.clear();
                 S.screen.commit("[info] cleared staged images for the session switch");
             }
+            // 028: same rule for /attach text files.
+            if (!S.pending_files.empty()) {
+                S.pending_files.clear();
+                S.screen.commit("[info] cleared staged files for the session switch");
+            }
             S.logger->event("session_switch", {{"id", S.session.meta.id},
                                              {"fresh", fresh ? "new" : "resume"},
                                              {"temp", S.temp_mode ? "on" : "off"}});
@@ -864,6 +870,119 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
                                : "run_bash now starts inside it"));
             return true;
         }
+        if (line.rfind("/attach", 0) == 0) {
+            // 028 (design 028 §4.4, Q4 approved): the single attach entry for
+            // the NEXT message. Content sniffing routes each path: an image
+            // joins the 026 staging (pending_images, its own 4 MiB budget),
+            // valid UTF-8 text joins pending_files (inlined into the message
+            // body at send time); anything else is refused with a hint. The
+            // command never sends on its own -- same two-stage discipline as
+            // /image (visible [ok] row, Enter is the consent, clear undoes it).
+            const auto arg = arg_of(line);
+            if (arg.empty()) {
+                S.screen.commit("usage: /attach <path> (text or image, next message;"
+                                " workspace-bounded) · /attach clear");
+                for (const auto& image : S.pending_images) {
+                    S.screen.commit(mini_agent::image_summary_line(
+                        image.display_path, image.media_type, image.raw_bytes));
+                }
+                for (const auto& file : S.pending_files) {
+                    S.screen.commit(mini_agent::file_summary_line(file));
+                }
+                const std::size_t total = S.pending_images.size() + S.pending_files.size();
+                if (total)
+                    S.screen.commit(std::to_string(total) + " staged · sent with your next Enter");
+                return true;
+            }
+            if (arg == "clear" || arg == "off") {
+                if (S.pending_images.empty() && S.pending_files.empty()) {
+                    S.screen.commit("[info] nothing staged");
+                    return true;
+                }
+                S.pending_images.clear();
+                S.pending_files.clear();
+                S.screen.commit("[ok] staged attachments cleared");
+                return true;
+            }
+            std::string root_text = S.config.workspace;
+            if (root_text.empty()) {
+                std::error_code ec;
+                root_text =
+                    std::filesystem::canonical(std::filesystem::current_path(), ec).string();
+                if (ec) {
+                    S.screen.commit("[error] cannot resolve the workspace for /attach");
+                    return true;
+                }
+            }
+            std::string attach_error;
+            std::vector<std::string> skipped;
+            auto loaded = mini_agent::load_file_attachments(std::filesystem::path(root_text),
+                                                            {std::string(arg)}, 1, &attach_error,
+                                                            &skipped);
+            if (!loaded) {
+                S.screen.commit("[error] attach: " +
+                                sanitize_display(attach_error.empty() ? std::string("unreadable")
+                                                                      : attach_error));
+                return true;
+            }
+            if (loaded->empty()) {
+                // Q3: an empty file is skipped, never silently.
+                S.screen.commit("[file] " + sanitize_display(std::string(arg)) +
+                                " · empty · skipped");
+                return true;
+            }
+            bool staged_image = false;
+            for (auto& attachment : *loaded) {
+                if (attachment.is_image) {
+                    std::string fit_error;
+                    if (!mini_agent::image_stage_fits(S.pending_images, attachment.image,
+                                                       &fit_error)) {
+                        S.screen.commit("[error] image: " +
+                                        sanitize_display(fit_error.empty() ? std::string("unfit")
+                                                                           : fit_error));
+                        continue;
+                    }
+                    S.screen.commit("[ok] " +
+                                    sanitize_display(mini_agent::file_summary_line(attachment)) +
+                                    " · staged, sent with your next message");
+                    S.pending_images.push_back(std::move(attachment.image));
+                    staged_image = true;
+                    continue;
+                }
+                std::string fit_error;
+                if (!mini_agent::file_stage_fits(S.pending_files, attachment, &fit_error)) {
+                    S.screen.commit("[error] attach: " +
+                                    sanitize_display(fit_error.empty() ? std::string("unfit")
+                                                                       : fit_error));
+                    continue;
+                }
+                S.screen.commit("[ok] " +
+                                sanitize_display(mini_agent::file_summary_line(attachment)) +
+                                " · staged, sent with your next message");
+                if (attachment.head_only)
+                    S.screen.commit(tint(colors_enabled(), "2",
+                                         "[hint] size unknown: only the first part of the file "
+                                         "was inlined · use read_file for the rest"));
+                S.pending_files.push_back(std::move(attachment));
+            }
+            // 027 M1/M2 advisories apply to a staged IMAGE only (a text block
+            // rides plain content -- the vision route cannot reject it).
+            if (staged_image) {
+                if (S.images_unsupported.load(std::memory_order_relaxed)) {
+                    S.screen.commit(tint(colors_enabled(), "2",
+                                         "[hint] current model rejected image content earlier · "
+                                         "sent as text markers only · /model switch to a "
+                                         "vision model and the stored images go again"));
+                } else if (const auto limits = mini_agent::lookup_models_dev(
+                               S.config.current.base_url, S.config.current.model)) {
+                    const auto warn = mini_agent::image_capability_warning(S.config.current.model,
+                                                                           limits->vision);
+                    if (!warn.empty())
+                        S.screen.commit("[warn] " + sanitize_display(warn));
+                }
+            }
+            return true;
+        }
         if (line.rfind("/image", 0) == 0) {
             // 026 (design 026 §4): stage an image for the NEXT message. The
             // payload stays in memory until run_turn commits it; the command
@@ -913,9 +1032,13 @@ bool handle_slash_impl(Ctx& S, std::string_view line) {
                 std::filesystem::path(root_text), {std::string(arg)}, mini_agent::kMaxImagesPerTurn,
                 mini_agent::kMaxImageBytes, &image_error);
             if (!loaded || loaded->empty()) {
-                S.screen.commit("[error] image: " + sanitize_display(image_error.empty()
-                                                                         ? std::string("unreadable")
-                                                                         : image_error));
+                std::string why = image_error.empty() ? std::string("unreadable") : image_error;
+                // 028: text files are no longer a dead end here -- /attach
+                // inlines them. Appended (not replacing) so the 026 "not a
+                // supported image" wording the smoke asserts still lands.
+                if (why.find("not a supported image") != std::string::npos)
+                    why += "; /attach handles text files too";
+                S.screen.commit("[error] image: " + sanitize_display(why));
                 return true;
             }
             // 026 fix: stage ONE at a time, the per-turn total still has to

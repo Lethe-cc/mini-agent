@@ -22,6 +22,7 @@
 #include "cli_common.hpp"
 #include "mini_agent/chat.hpp"
 #include "mini_agent/config.hpp"
+#include "mini_agent/file.hpp"  // 028: --file / @PATH attachments
 #include "mini_agent/image.hpp" // 026: --image attachments
 #include "mini_agent/log.hpp"
 #include "mini_agent/loop.hpp"
@@ -98,7 +99,20 @@ int cmd_ask(int argc, char** argv) {
     }
     std::vector<std::string> positional;
     std::vector<std::string> image_paths; // 026: --image PATH (repeatable)
+    std::vector<std::string> file_paths;  // 028: --file PATH / @PATH (repeatable)
     for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--file") == 0) {
+            if (i + 1 >= argc) {
+                std::cerr << "error: --file needs a PATH\n";
+                return kConfigError;
+            }
+            file_paths.emplace_back(argv[++i]); // loaded after --cwd is known
+            continue;
+        }
+        if (std::strncmp(argv[i], "--file=", 7) == 0) {
+            file_paths.emplace_back(argv[i] + 7);
+            continue;
+        }
         if (std::strcmp(argv[i], "--image") == 0) {
             if (i + 1 >= argc) {
                 std::cerr << "error: --image needs a PATH\n";
@@ -159,6 +173,32 @@ int cmd_ask(int argc, char** argv) {
         }
         positional.emplace_back(argv[i]);
     }
+    // 028 (design 028 §4.4, Q1 approved): a WHOLE positional token that starts
+    // with `@` is an attachment -- `@x.md` == `--file x.md`. The `@` prefix
+    // does not classify the type (content sniffing routes image vs text, same
+    // load_file_attachment rule as --file). Only the leading `@` of a
+    // standalone token counts: an `@` inside the question text (e.g. an email
+    // address) stays literal. Never scanned in stdin mode (`ask -`) -- the
+    // body comes from the pipe there, so `@` is just a character.
+    const bool stdin_mode =
+        positional.size() == 1 && positional[0] == "-"; // matches the branch below
+    if (!stdin_mode) {
+        std::vector<std::string> question_tokens;
+        for (const auto& token : positional) {
+            if (token.empty() || token.front() != '@') {
+                question_tokens.push_back(token);
+                continue;
+            }
+            const std::string path = token.substr(1);
+            if (path.empty() || path == "-") {
+                std::cerr << "error: \"" << token
+                          << "\" is not a file path (expected @PATH, or use --file PATH)\n";
+                return kConfigError;
+            }
+            file_paths.push_back(path);
+        }
+        positional = std::move(question_tokens);
+    }
     if (tools_mode != "off" && tools_mode != "ask" && tools_mode != "auto" &&
         tools_mode != "allowlist") {
         std::cerr << "error: --tools must be off|ask|allowlist|auto\n";
@@ -168,20 +208,26 @@ int cmd_ask(int argc, char** argv) {
         std::cerr << "error: --log-level must be info|debug|trace\n";
         return kConfigError;
     }
-    if (positional.size() == 1) {
-        if (positional[0] == "-") {
-            if (!read_stdin(&question)) {
-                std::cerr << "error: stdin is empty\n";
-                return kRuntimeError;
-            }
-        } else {
-            question = positional[0];
+    if (positional.size() == 1 && positional[0] == "-") {
+        if (!read_stdin(&question)) {
+            std::cerr << "error: stdin is empty\n";
+            return kRuntimeError;
         }
-    } else if (positional.empty() && !image_paths.empty()) {
-        question.clear(); // image-only prompt: "look at this" with no text
+    } else if (!positional.empty()) {
+        // One or more question tokens (a multi-word question needs shell
+        // quoting; several quoted args are joined, matching the `@a.md b.md
+        // "look"` example in 028 §4.4). Attachments were split off above.
+        for (std::size_t i = 0; i < positional.size(); ++i) {
+            if (i)
+                question.push_back(' ');
+            question += positional[i];
+        }
+    } else if (!image_paths.empty() || !file_paths.empty()) {
+        question.clear(); // attachment-only prompt: "look at this" with no text
     } else {
         std::cerr << "usage: mini-agent ask [--tools off|ask|allowlist|auto] [--cwd PATH] "
-                     "[--image PATH]... \"question\" | mini-agent ask - (stdin)\n";
+                     "[--image PATH]... [--file PATH]... [@PATH]... \"question\" | mini-agent ask "
+                     "- (stdin)\n";
         return kConfigError;
     }
     // v5 CLI interrupt: TTY only (read question above may already have
@@ -200,31 +246,38 @@ int cmd_ask(int argc, char** argv) {
     // degraded note lands on stderr after the reply (pipe contract).
     std::atomic<bool> images_unsupported{false};
     auto ask_provider_config = provider_with_retry_log(config, logger);
-    if (!image_paths.empty())
+    // 028: file_paths may carry sniffed images too (the --file channel diverts
+    // them to 026), so enable degraded-route handling for either channel.
+    if (!image_paths.empty() || !file_paths.empty())
         ask_provider_config.images_unsupported = &images_unsupported;
     mini_agent::OpenAiProvider provider(std::move(ask_provider_config));
     if (config.migrated_from_v1)
         logger.event(
             "config_migrate",
             {{"from", "1"}, {"to", "2"}, {"profiles", std::to_string(config.providers.size())}});
-    // 026 (design 026 §4): load + gate the attachments after --cwd is applied
-    // (the workspace bounds relative image paths) and before any network
-    // work, so a bad path fails with a file-level message, not an HTTP 400.
+    // 026/028 (design 026 §4, 028 §4.4): load + gate the attachments after
+    // --cwd is applied (the workspace bounds relative paths) and before any
+    // network work, so a bad path fails with a file-level message, not an
+    // HTTP 400. One root resolution shared by both channels (026 "one place"
+    // discipline).
     std::vector<mini_agent::ImageAttachment> images;
-    if (!image_paths.empty()) {
-        std::string image_error;
+    std::vector<std::string> file_blocks;
+    std::filesystem::path attach_root;
+    if (!image_paths.empty() || !file_paths.empty()) {
         std::error_code ec;
-        const std::filesystem::path root =
-            config.workspace.empty()
-                ? std::filesystem::canonical(std::filesystem::current_path(), ec)
-                : std::filesystem::path(config.workspace);
-        if (ec || root.empty()) {
-            std::cerr << "error: cannot resolve the workspace for --image\n";
+        attach_root = config.workspace.empty()
+                          ? std::filesystem::canonical(std::filesystem::current_path(), ec)
+                          : std::filesystem::path(config.workspace);
+        if (ec || attach_root.empty()) {
+            std::cerr << "error: cannot resolve the workspace for --image/--file\n";
             return kConfigError;
         }
-        auto loaded =
-            mini_agent::load_image_attachments(root, image_paths, mini_agent::kMaxImagesPerTurn,
-                                               mini_agent::kMaxImageBytes, &image_error);
+    }
+    if (!image_paths.empty()) {
+        std::string image_error;
+        auto loaded = mini_agent::load_image_attachments(attach_root, image_paths,
+                                                         mini_agent::kMaxImagesPerTurn,
+                                                         mini_agent::kMaxImageBytes, &image_error);
         if (!loaded) {
             std::cerr << "error: " << image_error << '\n';
             return kConfigError;
@@ -251,6 +304,53 @@ int cmd_ask(int argc, char** argv) {
         }
         logger.event("images", {{"attached", std::to_string(images.size())},
                                 {"bytes", std::to_string(total_bytes)}});
+    }
+    // 028: text/@file attachments. load_file_attachments re-sniffs each path,
+    // so an image pointed at with --file/@PATH joins the 026 channel here (its
+    // own 4 MiB budget) rather than the text budget; split_file_attachments
+    // then routes images into `images` and text into pre-built blocks.
+    if (!file_paths.empty()) {
+        std::string file_error;
+        std::vector<std::string> skipped;
+        auto loaded = mini_agent::load_file_attachments(attach_root, file_paths,
+                                                        mini_agent::kMaxFilesPerTurn, &file_error,
+                                                        &skipped);
+        if (!loaded) {
+            std::cerr << "error: " << file_error << '\n';
+            return kConfigError;
+        }
+        std::size_t text_bytes = 0;
+        std::size_t text_count = 0;
+        std::size_t truncated = 0;
+        for (const auto& attachment : *loaded) {
+            std::cerr << mini_agent::file_summary_line(attachment) << '\n';
+            if (!attachment.is_image) {
+                text_bytes += attachment.text.size();
+                ++text_count;
+                truncated += attachment.truncated_bytes;
+            }
+        }
+        // Q3 skip is not silent: echo each empty file the user pointed at so
+        // they can tell it was seen and dropped, not lost to a bug.
+        for (const auto& path : skipped)
+            std::cerr << "[file] " << path << " · empty · skipped\n";
+        auto split = mini_agent::split_file_attachments(std::move(*loaded));
+        file_blocks = std::move(split.blocks);
+        // Images diverted from --file must respect the SAME 026 per-turn gates
+        // (count + total raw bytes) as --image: image_stage_fits re-applies them
+        // over the merged staging. Fail-closed as a group -- the whole ask aborts
+        // rather than silently dropping an image the user pointed at.
+        for (auto& diverted : split.images) {
+            std::string fit_error;
+            if (!mini_agent::image_stage_fits(images, diverted, &fit_error)) {
+                std::cerr << "error: " << fit_error << '\n';
+                return kConfigError;
+            }
+            images.push_back(std::move(diverted));
+        }
+        logger.event("files", {{"attached", std::to_string(text_count)},
+                               {"bytes", std::to_string(text_bytes)},
+                               {"truncated", std::to_string(truncated)}});
     }
     mini_agent::Chat chat;
 
@@ -384,6 +484,9 @@ int cmd_ask(int argc, char** argv) {
         // 026: attachments ride the turn's User message; the loop prunes
         // payloads at the commit boundary (design 026 §5).
         turn_options.images = images;
+        // 028: inline text blocks ride the same User message (content stays a
+        // string; zero wire change).
+        turn_options.file_blocks = file_blocks;
         turn_options.image_keep_turns = config.image_keep_turns;
         // 026 D8: mid-turn injection works in ask too (script-friendly: the
         // model that tried to read an image gets it inside the same call).

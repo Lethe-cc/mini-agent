@@ -114,6 +114,29 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
             self.wfile.write(b"data: [DONE]\n\n")
             return
+        # 028: text-inline attachment E2E. The block rides the STRING body, so
+        # a reply naming whether "<file path=" reached the wire proves the CLI
+        # inlined it (zero multimodal parts -- image_count must be 0 for a text
+        # file). Kept apart from the 20-char echo truncation (the block lands
+        # after the question, past [:20]).
+        if last_flat.startswith("FILEECHO"):
+            has_block = "<file path=" in last_flat
+            if has_block and not image_count:
+                tag = "FILES SEEN"   # text inlined into the string body, no parts
+            elif has_block and image_count:
+                tag = "FILES+IMG"    # a block wrongly sat beside an image part
+            elif not has_block and image_count:
+                tag = "IMG ONLY"     # image diverted to 026, correctly not inlined
+            else:
+                tag = "FILES NONE"   # nothing attached (e.g. empty file skipped)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for chunk in ({"choices": [{"delta": {"content": tag}}]},
+                          {"choices": [{"delta": {}, "finish_reason": "stop"}]}):
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
         # 014: transient-failure scripts (before any 200 is sent).
         for prefix, fails, status in (("FLAKY429", 2, 429),
                                       ("FLAKY503", 1, 503),
@@ -426,6 +449,83 @@ def main():
     check("vision_degraded" in open(os.path.join(vr_dir, "vr.log")).read(),
           "027 M2: degradation logged as metadata")
     subprocess.run(["rm", "-rf", vr_dir], check=False)
+
+    # ---- 4c. 028 file attachments: --file text inline, @PATH, image diversion,
+    # binary reject, stdout pipe contract, empty skip. Own workspace + session
+    # dir so the FILEECHO mock branch (which inspects the whole body) is the
+    # only thing that can satisfy "FILES SEEN".
+    fa_dir = tempfile.mkdtemp(prefix="mini-agent-cli-file-")
+    with open(os.path.join(fa_dir, "note.md"), "w") as fh:
+        fh.write("the inline body\n")
+    with open(os.path.join(fa_dir, "empty.txt"), "w") as fh:
+        fh.write("")
+    with open(os.path.join(fa_dir, "bin.dat"), "wb") as fh:
+        fh.write(b"ok\x00hidden")
+    fe = dict(e, MINI_AGENT_SESSION_DIR=os.path.join(fa_dir, "sess"),
+              MINI_AGENT_LOG=os.path.join(fa_dir, "file.log"),
+              MINI_AGENT_RETRIES="0")
+    r = subprocess.run([binary, "ask", "--cwd", fa_dir, "--file", "note.md",
+                        "FILEECHO read this"], env=fe,
+                       capture_output=True, text=True, timeout=30)
+    check(r.returncode == 0 and "FILES SEEN" in r.stdout,
+          "028: ask --file inlines a <file> block the mock saw on the wire")
+    check(r.stdout.strip().endswith("FILES SEEN"),
+          "028: stdout stays reply-only (block never leaks to the pipe)")
+    check("[file] note.md" in r.stderr and "text" in r.stderr,
+          "028: stderr echoes the [file] summary line")
+    check('"name": "files"' in open(os.path.join(fa_dir, "file.log")).read() or
+          "files" in open(os.path.join(fa_dir, "file.log")).read(),
+          "028: a files log event was recorded (metadata only)")
+    # @PATH positional token == --file, same channel.
+    r = subprocess.run([binary, "ask", "--cwd", fa_dir, "@note.md",
+                        "FILEECHO at token"], env=fe,
+                       capture_output=True, text=True, timeout=30)
+    check(r.returncode == 0 and "FILES SEEN" in r.stdout,
+          "028: @PATH positional attaches like --file (Q1)")
+    # A real PNG via @PATH diverts to the image channel: NO inline block, and
+    # image_count>0 -> the mock reports FILES+IMG if a block leaked (must not).
+    png2 = os.path.join(fa_dir, "shot.png")
+    raw_px = b"".join(b"\x00" + bytes([(x * 8) % 256 for x in range(8)]) for _ in range(8))
+    with open(png2, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n"
+                 + _chunk(b"IHDR", struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0))
+                 + _chunk(b"IDAT", _zlib.compress(raw_px)) + _chunk(b"IEND", b""))
+    r = subprocess.run([binary, "ask", "--cwd", fa_dir, "@shot.png",
+                        "FILEECHO img via file"], env=fe,
+                       capture_output=True, text=True, timeout=30)
+    check(r.returncode == 0 and "IMG ONLY" in r.stdout and "[image]" in r.stderr,
+          "028: --file/@ on an image routes to the 026 channel (part, no inline block)")
+    # empty file -> skipped with an echo, turn still sends (question only).
+    r = subprocess.run([binary, "ask", "--cwd", fa_dir, "--file", "empty.txt",
+                        "FILEECHO empty probe"], env=fe,
+                       capture_output=True, text=True, timeout=30)
+    check(r.returncode == 0 and "empty · skipped" in r.stderr,
+          "028: an empty --file is skipped with a visible note (Q3, not silent)")
+    check("FILES BAD" not in r.stdout and "FILES SEEN" not in r.stdout,
+          "028: the skipped file produced no block (echo tag absent)")
+    # binary -> fail-closed before any network use.
+    r = subprocess.run([binary, "ask", "--cwd", fa_dir, "--file", "bin.dat",
+                        "should not send"], env=fe,
+                       capture_output=True, text=True, timeout=30)
+    check(r.returncode != 0 and "binary file" in r.stderr,
+          "028: a binary --file is refused with the read_file hint")
+    # @- and bare @ are rejected as malformed, not treated as a path.
+    r = subprocess.run([binary, "ask", "--cwd", fa_dir, "@-", "x"], env=fe,
+                       capture_output=True, text=True, timeout=30)
+    check(r.returncode != 0 and "not a file path" in r.stderr,
+          "028: `@-` is rejected, not silently consumed")
+    # budget: 9 text files > kMaxFilesPerTurn (8) -> whole batch refused.
+    for i in range(9):
+        with open(os.path.join(fa_dir, f"f{i}.txt"), "w") as fh:
+            fh.write("x" * 64)
+    many = ["--file", "f0.txt", "--file", "f1.txt", "--file", "f2.txt", "--file", "f3.txt",
+            "--file", "f4.txt", "--file", "f5.txt", "--file", "f6.txt", "--file", "f7.txt",
+            "--file", "f8.txt"]
+    r = subprocess.run([binary, "ask", "--cwd", fa_dir] + many + ["over budget"], env=fe,
+                       capture_output=True, text=True, timeout=30)
+    check(r.returncode != 0 and "too many files" in r.stderr,
+          "028: the 9-file batch is refused before the turn (count gate)")
+    subprocess.run(["rm", "-rf", fa_dir], check=False)
 
     # ---- 5. 016 session export / prune -----------------------------------
     lc_dir = tempfile.mkdtemp(prefix="mini-agent-cli-lifecycle-")

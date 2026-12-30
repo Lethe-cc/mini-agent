@@ -29,10 +29,13 @@
 namespace mini_agent::tui {
 
 constexpr std::string_view kCommands[] = {
-    "/approve", "/compact", "/config",   "/context",   "/cwd",     "/debug",
-    "/exit",    "/help",    "/image",    "/login",     "/mcp",     "/model",
+    "/approve", "/attach",  "/compact",  "/config",    "/context", "/cwd",
+    "/debug",   "/exit",    "/help",     "/login",     "/mcp",     "/model",
     "/models",  "/preview", "/provider", "/reasoning", "/session", "/sessions",
     "/shell",   "/sidebar", "/sysinfo",  "/tools",     "/version"};
+// 028 (Q4): /image is a hidden alias of the image branch of /attach -- it
+// still dispatches (muscle memory + 026/027 smoke regression) but is NOT in
+// kCommands, so Tab completion and the "/" listing surface only /attach.
 
 // ---------------------------------------------------------------- pure helpers
 

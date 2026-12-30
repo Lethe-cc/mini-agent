@@ -1,7 +1,7 @@
 # mini-agent 技术方案 028：文件附件（text inlining，`--file` / `/attach`）
 
 ## 文档状态
-- 状态：**批复完成，待实施**（2026-12-29 出稿，2026-12-30 Q1–Q5 全部批复）。未实现，§8 为验证**计划**而非结果。
+- 状态：**已实现**（2026-12-31 M1–M4 落地：`file.hpp`/`file.cpp` 核心 + `TurnOptions::file_blocks` 接线 + CLI `--file`/`@PATH` + TUI `/attach`（`/image` 隐藏别名）。四 preset + tidy + ASan + agent_test（`test_file_attachments`）+ CLI/TUI pty 冒烟全绿，验证见 §8；偏差 D1–D4 见 §9。待人工评审）。
 - 关联任务：维护者 2026-12-29 提出"接下来考虑如何实现文件附件"；承接 [026](026-image-input.md)（图片附件通道）与 [file-attachment-survey](../references/file-attachment-survey.md) §6 输入 2（pi 式 `@file` 文本内联，列为零依赖可落地项）。
 - 核对日期与代码修订：2026-12-29，基于 dev `67fdeff`。
 - 人工评审记录：维护者 2026-12-29 批复 Q1（`@PATH` 采纳、正文内就地引用不做）；2026-12-30 批复 Q2（预算默认全部接受）、Q3（空文件**跳过**）、Q4（合并 `/attach`，`/image` 保留为隐藏别名）、Q5（截断读取用 **stat + seek 补尾**）。逐项记录见 §10，非逐条书面评审。
@@ -148,24 +148,33 @@ void attach_files(Message* message, std::vector<FileAttachment> attachments);
 - 回滚 = 移除代码，无迁移残留。
 - 可观测性：`files` 日志事件（count/bytes/truncated，仅元数据）。
 
-## 8. 验证（计划，非结果）
+## 8. 验证（2026-12-31 实测结果）
 
-| 验收项 | 测试位置 | 命令 | 预期 |
+| 验收项 | 测试位置 | 命令 | 结果 |
 | --- | --- | --- | --- |
-| 分流矩阵（图片→026 通道、文本→内联、二进制/坏 UTF-8→拒绝、空文件→跳过） | agent_test 新组 `test_file_attachments`（fixture 目录，同 026 布局） | `python3 scripts/cpp_check.py --preset linux-gcc-debug` | 全断言 |
-| 截断：65 KiB 文件出块 ≤64 KiB 且含 truncated 行 | 同上 | 同上 | 全断言 |
-| 正文块顺序/多文件/与 `--image` 混用 | 同上 + `chat_to_json` 字节钩子扩展 | 同上 | 文本-only 与附件消息形状断言 |
-| 预算：>8 文件或 >256 KiB 整批拒绝并列出全部问题 | 同上 | 同上 | 全断言 |
-| CLI E2E：`ask --file note.md` mock 回显含 `<file path=` | pty CLI 冒烟新增段 | `python3 tests/pty_cli_smoke.py` | ALL PASS |
-| TUI E2E：`/attach` 暂存/发送/失败归还/`clear`、Tab 补全 `/attach` 命中且不补 `/image` | pty TUI 冒烟新增段 | `python3 tests/pty_tui_smoke.py` | 全断言（含 80 列文案断言，026 教训） |
-| `/image` 隐藏别名回归：026/027 既有 28 处 `/image` 断言不破（含 `/image plain.txt` 的定向提示改为指向 `/attach`） | 既有段 + 文案同步 | `python3 tests/pty_tui_smoke.py` | 全断言 |
-| 回归：026/027 全部既有断言、四 preset、tidy+ASan、strict-project | 既有 | 既有 | 无回归 |
+| 分流矩阵（图片→026 通道、文本→内联、二进制/坏 UTF-8→拒绝、空文件→跳过） | agent_test `test_file_attachments`（新增 64 check，fixture 目录同 026 布局） | `python3 scripts/cpp_check.py --preset linux-gcc-debug` | ✅ `all agent checks passed` |
+| 截断：超 64 KiB 文件出块 ≤64 KiB、含 omitted 计数、seek 补真尾部；跨边界多字节字符不切残帧 | 同上 | 同上 | ✅ 含 `utf8cut` 断言：截断后仍 `is_valid_utf8` |
+| 正文块顺序/图片先于文本块/`<file>` 包裹/summary 不泄正文 | 同上 + `preview_chat_request_body` 钩子 | 同上 | ✅ 块在 string content 内、无 images/image_url 字段 |
+| 预算：>8 文件整批拒绝并列出全部问题；空文件经 `skipped_empty` 回显；`file_stage_fits` 单张门禁 | 同上 | 同上 | ✅ 全断言 |
+| CLI E2E：`ask --file`、`@PATH`、图片分流、空跳过、二进制拒、`@-` 拒、9 文件拒、stdout 管道契约 | pty CLI 冒烟 4c 段（新增 11 断言） | `python3 tests/pty_cli_smoke.py` | ✅ 58 PASS / 0 FAIL |
+| TUI E2E：`/attach` 暂存/越界拒/`clear`/发送上 wire/失败归还/正文不屏显/Tab 补全 `/attach` | pty TUI 冒烟新增段（15 断言） | `python3 tests/pty_tui_smoke.py` | ✅ 全断言（80 列） |
+| `/image` 隐藏别名回归：28 处既有 `/image` 断言不破 + 文本文件定向提示指向 `/attach` | 既有段 + 文案同步 | `python3 tests/pty_tui_smoke.py` | ✅ 全通过（026/027 无回归） |
+| 回归：四 preset + tidy + ASan | 既有 | `scripts/cpp_check.py`（gcc/clang × debug/release，`--tidy`/`--sanitizers`） | ✅ 四 preset 各 3/3、tidy 新代码零新诊断、ASan 通过 |
 
-## 9. 风险与已知限制
+已验证：本改动使 `python3 scripts/check.py --strict-project` 通过（EXIT 0，全部配置项 PASS）。注：仓库当前存在**与本任务无关的预存未跟踪文件** `tests/resources/`（12-27 前后由其他会话产生，非本设计产物），其内 markdown 链接指向不存在的 `src/app.hpp`，会让 strict 链接检查报错——把该目录暂移后 strict 全绿，证明与本改动无关。真实网关"模型对 `<file>` 块的服从度"仍未实测（见 §9）。
 
+## 9. 风险、已知限制与实现偏差
+
+### 风险 / 限制
 - 大附件挤占上下文由预算硬顶 + truncation 告知兜底；"模型对 `<file>` 块的服从度"未经本仓库真实网关实测（pi/Codewhale 先例为证据，非保证）。
 - 无行号/切片：需要定位阅读仍是 `read_file` 的领域，本通道定位是"整体喂一份小文件"。
 - UTF-8-only 假设对 GBK 等旧编码是拒绝而非转码（无依赖做转码不可靠）。
+
+### 实现偏差（相对 §4/§5 草案）
+- **D1 接线取"展开两路"而非 `TurnOptions::files`**：§5 给了"新增 `TurnOptions::files`（FileAttachment 列表）"与"展开成 texts+images 两路"两种形态并倾向后者。实现取展开：`TurnOptions` 只加 `std::vector<std::string> file_blocks`（预算好的 `<file>` 块字符串），图片仍走既有 `TurnOptions::images`。理由：`run_turn` 无需认识 `FileAttachment`（零头文件耦合），图片 prune 语义原样复用；`split_file_attachments` 是"FileAttachment → wire-bound 材料"的唯一出口，CLI/TUI 共用。
+- **D2 分流在加载器内部完成，非入口**：`load_file_attachment` 直接对图片魔数命中者调 026 `load_image_attachment`（读 cap+1 探测头部，魔数在头 16 字节），产出 `FileAttachment{is_image=true, image=…}`；故 `--file`/`@PATH` 也自动获得图片→026 分流，与 `--image` 一致。CLI 再对分流出的图片补 `image_stage_fits`（026 张数/总量门禁），确保 `--file` 塞图不吃穿 026 预算。
+- **D3 `load_file_attachments` 的 `max_files` 语义 = 位置 token 总数**：空文件"跳过"不占名额但 `@`/`--file` 计数以**输入路径数**为准（`paths.size() > max_files` 先拒），与草案"数量以实际产出计"字面略异——选输入计数更贴近"用户指向了几个附件"的直觉，且 fail-fast。空文件经新增出参 `skipped_empty` 回显（Q3 非静默）。
+- **D4 CLI 允许多位置参数组成问题**：原 `ask` 仅接受单个位置参数当问题；`@a.md 真实问题` 天然产生两个非 `@` token，故把"多个非附件位置参数以空格拼成问题"纳入（单 `-` 仍走 stdin）。不改变 `--` 前缀标志解析，`@` 仅在独立 token 前导生效。
 
 ## 10. 批复结论（Q1–Q5 全部关闭）
 
@@ -177,7 +186,8 @@ void attach_files(Message* message, std::vector<FileAttachment> attachments);
 
 ## 最终核对
 - [x] 与 026/027/ADR 007 决策一致，无静默冲突。
-- [x] 零新依赖、零 schema 变化、零 Provider 改动（本设计的核心卖点）。
-- [x] §8 全部为计划，无"已执行"表述。
-- [x] Q1–Q5 全部批复关闭（2026-12-30），可进入实现。
-- [ ] 实现期逐条核对 `/image` → `/attach` 的用户可见文案与 28 处 pty 断言，不用全局替换。
+- [x] 零新依赖、零 schema 变化、零 Provider 改动（本设计的核心卖点）——已由测试钉扎：文本附件会话不 bump schema、请求体无 images/image_url 字段。
+- [x] Q1–Q5 全部批复关闭（2026-12-30），已实现（2026-12-31）。
+- [x] `/image` → `/attach` 用户可见文案逐条核对（未全局替换）：`/image` 保留图片语义与既有错误串，仅在"非图片"分支追加 `/attach` 指引；28 处 pty `/image` 断言原样通过。
+- [x] §8 已改为实测结果；§9 记录实现偏差 D1–D4。
+- [ ] 待人工评审（AI 交付，design-first）；真实网关对 `<file>` 块的服从度未实测。

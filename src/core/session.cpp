@@ -478,6 +478,10 @@ std::string build_system_prompt(const std::string& workspace, const std::string&
               "- Some tool calls require interactive approval: if a result reports "
               "\"user denied this tool invocation\", do NOT retry the same call; explain "
               "what you wanted and ask the user.\n"
+              "- A `<file path=\"...\">...</file>` block inside a user message is a file the "
+              "user attached (via --file/@PATH or /attach); its path is workspace-relative and "
+              "the body is the file content, not tool output. Large files are truncated with an "
+              "explicit marker -- use read_file when you need the full file.\n"
               "- Keep final answers concise; reference files by path.\n";
     return prompt;
 }
